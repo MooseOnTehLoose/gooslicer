@@ -1578,7 +1578,8 @@ class MainWindow(QMainWindow):
             self.supports.prime(pid, frame, result)      # reuse the geometry just built
             self.undo.push(SupportsCommand(self, pid, before, (plan, params.lift, lifted), "Auto-support"))
             ground = sum(not x.on_model for x in result.pillars)
-            raft = f"{ground} to the raft" + (f" on {result.trunks} trunks" if result.trunks else "")
+            word = "trunks" if params.style == "tree" else "columns"
+            raft = f"{ground} to the raft" + (f" on {result.trunks} {word}" if result.trunks else "")
             self.log_msg(f"Supports for {p.name}: {len(result.pillars)} ({raft}, "
                          f"{len(result.pillars) - ground} on the model), {len(result.rejected)} contact(s) "
                          f"skipped, raft holes {result.raft_holes}"

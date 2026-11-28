@@ -70,8 +70,7 @@ def test_tee_auto_support_no_islands_watertight():
 
 
 def test_raft_outline_and_holes():
-    from dataclasses import replace
-    p = replace(S.SupportParams(), raft_style="holes")       # SatelLite's hex holes
+    p = S.SupportParams()
     big = _lifted(trimesh.creation.box((30, 30, 2)))
     _, res, islands = S.auto_support(big, p)
     assert islands == []
@@ -96,22 +95,35 @@ def test_raft_outline_and_holes():
     assert np.allclose(r, p.hole_radius, atol=0.01)
 
 
-def test_lattice_raft_is_open_and_holds_every_foot():
-    """The default raft is a lattice: most of its outline is open, every pillar foot stands on
-    material, and it is one connected piece."""
-    from shapely.geometry import Point
+def test_tips_share_spaced_columns_between_raft_holes():
+    """Close tips share columns no closer than column_spacing (or the tight fallback); the
+    columns stand on the spots between holes of one even grid, and every hole is kept."""
+    from scipy.spatial import cKDTree
     p = S.SupportParams()
     big = _lifted(trimesh.creation.box((30, 30, 2)))
-    _, res, islands = S.auto_support(big, p)
-    assert islands == [] and res.mesh.is_watertight
+    contacts = S.detect_contacts(big, p)
+    planned = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
+    res = S.build_supports(big, contacts, p)
+    assert res.mesh.is_watertight
     ground = [pl for pl in res.pillars if not pl.on_model]
-    top = S.raft_outline(ground, p)
-    lat = S.lattice_outline(top, ground, p)
-    assert lat.geom_type == "Polygon" and len(lat.interiors) == res.raft_holes > 10
-    assert lat.area < 0.75 * top.area
-    assert all(lat.contains(Point(pl.foot[:2])) for pl in ground)
-    from gooslicer.hollow import to_manifold
-    assert to_manifold(res.mesh).slice(0.25).area() == pytest.approx(lat.area, rel=0.08)
+    assert len(ground) == len(planned) and res.trunks < 0.6 * len(planned)
+    feet = np.unique(np.round([pl.foot[:2] for pl in ground], 6), axis=0)
+    assert len(feet) == res.trunks
+    d, _ = cKDTree(feet).query(feet, 2)
+    assert d[:, 1].min() >= 2 * S.foot_radius(p) + 0.25 - 1e-6
+    spots = S.pillar_spots(feet.min(0) - 4, feet.max(0) + 4, p)
+    ds, _ = cKDTree(spots).query(feet)
+    assert ds.max() < 1e-6
+    for pl in ground:                       # branches rise at least 45° to the column top
+        if pl.path:
+            a, b = pl.path[0], pl.path[1]
+            assert a[2] - b[2] >= np.linalg.norm(a[:2] - b[:2]) * S.BRANCH_RISE - 1e-6
+    a, r = S.hole_layout(p)
+    top = S.raft_outline([pl for pl in ground], p)
+    cs = S.hole_centres(top.bounds[:2], top.bounds[2:], a)
+    from shapely import contains_xy
+    inner = top.buffer(-(p.raft_height / np.tan(np.radians(p.raft_slot_angle))) - (r + 0.3))
+    assert res.raft_holes == contains_xy(inner, cs[:, 0], cs[:, 1]).sum() > 10
 
 
 def test_braces_are_thin_and_in_small_groups():
@@ -120,10 +132,11 @@ def test_braces_are_thin_and_in_small_groups():
     p = S.SupportParams()
     big = _lifted(trimesh.creation.box((30, 30, 2)))
     contacts = S.detect_contacts(big, p)
-    ground = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
-    pairs = S._brace_pairs(ground, p.diamond_width, p.edge_width, p.brace_group)
+    planned = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
+    _, cols = S.group_columns(big, planned, p)
+    pairs = S._brace_pairs(cols, p.diamond_width, p.edge_width, p.brace_group)
     assert pairs
-    n = len(ground)
+    n = len(cols)
     a, b = np.array(pairs).T
     _, lab = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)
     assert np.bincount(lab).max() <= p.brace_group
@@ -287,7 +300,7 @@ def test_joined_support_mesh_slices_like_the_union():
 
     from gooslicer.slicer import _Body
     model = trimesh.creation.icosphere(3, radius=8)
-    model.apply_translation([0, 0, 15])
+    model.apply_translation([0, 0, 22])                   # tall enough for braces between columns
     p = S.SupportParams()
     res = S.build_supports(model, S.detect_contacts(model, p), p)
     assert res.mesh is not None and len(res.pillars) > 5 and res.braces > 0

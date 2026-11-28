@@ -646,7 +646,7 @@ class Viewport(HandlesMixin, QOpenGLWidget):
         # supports first when solid (they hide what's behind them), last when see-through
         self._draw_meshes(sup if sa >= OPAQUE else [], vp, u_mvp, u_n, u_c, u_alpha, cull=True)
         self._draw_meshes(clear, vp, u_mvp, u_n, u_c, u_alpha, layered=True)
-        self._draw_meshes(sup if sa < OPAQUE else [], vp, u_mvp, u_n, u_c, u_alpha)
+        self._draw_meshes(sup if sa < OPAQUE else [], vp, u_mvp, u_n, u_c, u_alpha, nearest=True)
         self._draw_selected_guides(vp)
         if self.hole_preview is not None:
             self._draw_hole_preview(vp)
@@ -674,10 +674,12 @@ class Viewport(HandlesMixin, QOpenGLWidget):
             self._ss_resolve(fbo)
 
     def _draw_meshes(self, items, vp, u_mvp, u_n, u_c, u_alpha, cull: bool = False,
-                     layered: bool = False) -> None:
+                     layered: bool = False, nearest: bool = False) -> None:
         """Draw (buffer, 4x4 matrix, rgb, opacity) items with the mesh program. See-through ones
-        (opacity < 1) show front faces only and blend. Unlayered (supports) they write no depth,
-        so everything behind them stays visible. `layered` (see-through parts) draws each part
+        (opacity < 1) show front faces only and blend, writing no depth, so everything behind
+        them stays visible. `nearest` (see-through supports) first writes the items' depth with
+        no colour, then blends only their nearest surface: hundreds of pillars blended over each
+        other otherwise add up to one flat mass in which the front pillars can't be seen. `layered` (see-through parts) draws each part
         back to front so its nearest surface is always on top at exactly its opacity: a depth
         pre-pass finds that surface, the faces behind it (a hollow's inside walls) go first,
         then the nearest surface over them. Without it, unsorted faces paint inner walls over
@@ -696,6 +698,16 @@ class Viewport(HandlesMixin, QOpenGLWidget):
             GL.glEnable(GL.GL_CULL_FACE)
             GL.glCullFace(GL.GL_BACK)
         layered = layered and see_through
+        if nearest and see_through:
+            GL.glColorMask(GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE)
+            GL.glDepthMask(GL.GL_TRUE)
+            for buf, M, _col, _a in items:
+                GL.glUniformMatrix4fv(u_mvp, 1, GL.GL_TRUE, (vp @ M).astype(np.float32))
+                GL.glFrontFace(GL.GL_CW if np.linalg.det(M[:3, :3]) < 0 else GL.GL_CCW)
+                buf.draw()
+            GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
+            GL.glDepthMask(GL.GL_FALSE)
+            GL.glDepthFunc(GL.GL_LEQUAL)
         if layered:                                 # farthest part first
             items = sorted(items, key=lambda it: -float((vp @ it[1][:, 3])[2] / max(abs((vp @ it[1][:, 3])[3]), 1e-9)))
         for buf, M, col, a in items:
@@ -728,6 +740,7 @@ class Viewport(HandlesMixin, QOpenGLWidget):
             buf.draw()                              # the nearest surface, on top
             GL.glDepthFunc(GL.GL_LESS)
         GL.glFrontFace(GL.GL_CCW)
+        GL.glDepthFunc(GL.GL_LESS)
         GL.glUniform1f(u_alpha, 1.0)
         GL.glDepthMask(GL.GL_TRUE)
         GL.glDisable(GL.GL_CULL_FACE)

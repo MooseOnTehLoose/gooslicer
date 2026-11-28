@@ -59,6 +59,8 @@ class SupportParams:
     bracing: bool = True
     brace_ratio: float = 0.55           # GooSlicer: rods at most this × the pillar width thick
     brace_group: int = 4                # GooSlicer: most pillars braced together into one piece
+    column_spacing: float = 2.5         # GooSlicer: nearest two pillars to the raft may stand (centres);
+                                        # tips closer together share a pillar through short branches
     # plate connection (pillar foot)
     plat_connect: bool = False          # platConnect.hasPlatConnect
     plat_connect_radius: float = 4.0    # platConnect.radius
@@ -76,10 +78,6 @@ class SupportParams:
     hole_radius: float = 1.0            # holeRadius
     hole_interval: float = 3.0          # holeInterval
     hole_edges: int = 12                # holeEdgeNum
-    raft_style: str = "lattice"         # GooSlicer: "lattice" (open grid) or "holes" (SatelLite's hex holes)
-    raft_pitch: float = 5.0             # GooSlicer: lattice grid spacing
-    raft_bar: float = 0.8               # GooSlicer: lattice bar width
-    raft_rim: float = 1.0               # GooSlicer: lattice rim width
     # placement
     lift: float = 5.0                   # LiftHeight: model bottom above the plate
     # tree structure (script type 0); names OBSERVED, roles GOOSLICER (08 §8)
@@ -370,7 +368,7 @@ class SupportResult:
     rejected: list[Contact] = field(default_factory=list)
     braces: int = 0
     raft_holes: int = 0
-    trunks: int = 0                 # tree: vertical trunks to the raft (EVO: 0)
+    trunks: int = 0                 # columns (EVO) or trunks (tree) standing on the raft
 
 
 def join_solids(solids: list[m3.Manifold]) -> trimesh.Trimesh | None:
@@ -554,19 +552,120 @@ def build_supports(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPa
     pillars, rejected = plan_pillars(model, contacts, p)
     if not pillars:
         return SupportResult(None, [], rejected)
+    on_model = [pl for pl in pillars if pl.on_model]
+    grounded, columns = group_columns(model, [pl for pl in pillars if not pl.on_model], p)
+    pillars = on_model + grounded
     n = max(6, int(p.poly_edges))
     solids: list[m3.Manifold] = []
-    for pl in pillars:
+    for pl in on_model:
         solids += _tip_solids(pl, p, n)
         solids += _pillar_solids(pl, p, n)
-    ground = [pl for pl in pillars if not pl.on_model]
-    braces = _bracing(ground, p) if p.bracing else []
+    rt = p.pillar_top_width / 2
+    for pl in grounded:
+        solids += _tip_solids(pl, p, n)
+        if pl.path and len(pl.path) == 3:            # branch from the tip end over to its column
+            solids.append(_frustum(pl.path[0], pl.path[1], rt, rt, n))
+    for col in columns:
+        solids += _pillar_solids(col, p, n)
+        solids.append(_sphere(col.tip_end, rt, n))
+    braces = _bracing(columns, p) if p.bracing else []
     solids += braces
     holes = 0
-    if p.raft and ground:
-        raft, holes = _raft(ground, p)
+    if p.raft and columns:
+        raft, holes = _raft(columns, p)
         solids.append(raft)
-    return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes)
+    return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes, trunks=len(columns))
+
+
+BRANCH_RISE = 1.0       # a branch climbs at least this much per mm across (45°) [GOOSLICER]
+
+
+def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams) -> tuple[list[Pillar], list[Pillar]]:
+    """Gather pillars that reach the raft into columns no closer than column_spacing [GOOSLICER].
+    With raft holes the columns stand on the spots between holes (`pillar_spots`), so the hole
+    grid stays whole. Tip ends are taken lowest first: each joins the nearest column within
+    column_spacing through a straight branch rising at least 45°, else starts a new column at
+    the nearest free spot. A column's top sits low enough for every branch, its drop to the raft
+    and every branch must clear the model; a tip end that fits nowhere keeps its own straight
+    pillar. Returns (pillars with their paths, columns as pillars from column top to foot)."""
+    if not ground:
+        return [], []
+    base = p.base_z
+    rb = p.pillar_top_width / 2
+    E = np.array([pl.tip_end for pl in ground])
+    spots = pillar_spots(E[:, :2].min(0) - 4, E[:, :2].max(0) + 4, p)
+    spot_tree = cKDTree(spots) if spots is not None and len(spots) else None
+    sp = max(p.column_spacing, p.pillar_bottom_width + 0.4)
+    tight = max(2 * foot_radius(p), p.pillar_bottom_width) + 0.25      # never closer than this
+    rc = caster(model)
+    cxy: list[np.ndarray] = []
+    ctop: list[float] = []
+    members: list[list[int]] = []
+
+    def drop_clear(top) -> bool:
+        dist, tri = rc.vertical(np.asarray(top)[None])
+        return tri[0] < 0 or top[2] - dist[0] <= base + 1e-3
+
+    for i in np.argsort(E[:, 2], kind="stable"):
+        e = E[i]
+        done = False
+        if cxy:
+            X = np.array(cxy)
+            d = np.linalg.norm(X - e[:2], axis=1)
+            for c in np.argsort(d)[:4]:
+                if d[c] > sp:
+                    break
+                t = min(ctop[c], e[2] - d[c] * BRANCH_RISE)
+                if t < base + 0.5:
+                    continue
+                top = np.r_[X[c], t]
+                A = [e] + ([E[j] for j in members[c]] if t < ctop[c] else [])
+                if not np.all(_segments_clear(model, np.array(A), np.tile(top, (len(A), 1)), rb)):
+                    continue
+                ctop[c] = t
+                members[c].append(i)
+                done = True
+                break
+        if done:
+            continue
+        cands = []
+        if spot_tree is not None:
+            for k in spot_tree.query_ball_point(e[:2], sp):
+                cands.append(spots[k])
+            cands.sort(key=lambda q: float(np.linalg.norm(q - e[:2])))
+        else:
+            cands = [e[:2].copy()]
+        X = np.array(cxy) if cxy else np.zeros((0, 2))
+        best = None
+        for tier in (sp, tight):
+            for q in cands:
+                d = float(np.linalg.norm(q - e[:2]))
+                t = e[2] - d * BRANCH_RISE
+                if t < base + 0.5 or (len(X) and np.linalg.norm(X - q, axis=1).min() < tier - 1e-9):
+                    continue
+                top = np.r_[q, t]
+                if not drop_clear(top) or (d > 1e-6 and not _segment_clear(model, e, top, rb)):
+                    continue
+                best = top
+                break
+            if best is not None:
+                break
+        if best is None:
+            best = e.copy()             # its own straight pillar, as planned
+        cxy.append(best[:2].copy())
+        ctop.append(float(best[2]))
+        members.append([int(i)])
+
+    out, columns = [], []
+    for c, ms in enumerate(members):
+        top = np.r_[cxy[c], ctop[c]]
+        foot = np.r_[cxy[c], base]
+        columns.append(Pillar(Contact(top, np.array([0.0, 0.0, -1.0])), top, foot, False))
+        for j in ms:
+            pl = ground[j]
+            path = [pl.tip_end, top, foot] if np.linalg.norm(pl.tip_end - top) > 1e-6 else None
+            out.append(Pillar(pl.contact, pl.tip_end, foot, False, path))
+    return out, columns
 
 
 def _tip_solids(pl: Pillar, p: SupportParams, n: int) -> list[m3.Manifold]:
@@ -970,6 +1069,45 @@ def raft_outline(ground: list[Pillar], p: SupportParams):
     return MultiPoint(pts).convex_hull.buffer(grow, quad_segs=8)
 
 
+def foot_radius(p: SupportParams) -> float:
+    return p.plat_connect_radius if p.plat_connect else p.pillar_bottom_width / 2
+
+
+def hole_layout(p: SupportParams) -> tuple[float, float] | None:
+    """(pitch, radius) of the raft's hole grid, or None without holes. The grid is laid out
+    first, the same everywhere and anchored to the plate, and the pillars stand between the
+    holes [GOOSLICER]. A hole shrinks below holeRadius when a pillar foot would not otherwise
+    fit at the middle of three holes (pitch / √3 from each)."""
+    if not (p.raft and p.raft_holes and p.hole_radius > 0 and p.hole_interval > 0):
+        return None
+    a = p.hole_interval
+    r = min(p.hole_radius, a / math.sqrt(3) - foot_radius(p) - 0.1)
+    return (a, r) if r >= 0.4 else None
+
+
+def hole_centres(lo, hi, a: float) -> np.ndarray:
+    """Hex grid of hole centres at pitch a covering the box lo..hi (x, y), anchored at the
+    plate origin so it does not move with the pillars."""
+    dx = a * math.sqrt(3) / 2
+    i = np.arange(math.floor(lo[0] / dx) - 1, math.ceil(hi[0] / dx) + 2)
+    j = np.arange(math.floor(lo[1] / a) - 1, math.ceil(hi[1] / a) + 2)
+    I, J = np.meshgrid(i, j, indexing="ij")
+    return np.column_stack([(I * dx).ravel(), (J * a + np.where(I % 2, a / 2, 0)).ravel()])
+
+
+def pillar_spots(lo, hi, p: SupportParams) -> np.ndarray | None:
+    """Where a pillar may stand on a raft with holes: the middle of each three neighbouring
+    holes (hex grid: pitch / √3 apart). None when there are no holes."""
+    lay = hole_layout(p)
+    if lay is None:
+        return None
+    a, _ = lay
+    c = hole_centres(lo, hi, a)
+    t = c[Delaunay(c).simplices]
+    edge = np.linalg.norm(t - np.roll(t, 1, axis=1), axis=2)
+    return t[np.all(np.abs(edge - a) < 1e-6, axis=1)].mean(axis=1)    # equilateral cells only
+
+
 def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
     top = raft_outline(ground, p)
     inset = p.raft_height / max(math.tan(math.radians(p.raft_slot_angle)), 1e-3)
@@ -979,85 +1117,25 @@ def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
     pts = [(x, y, 0.0) for x, y in bot.exterior.coords] + [(x, y, p.raft_height) for x, y in top.exterior.coords]
     raft = m3.Manifold.hull_points(pts)
     holes = 0
-    if p.raft_holes and p.raft_style == "lattice" and p.raft_pitch > p.raft_bar > 0:
-        return _lattice(raft, top, ground, p)
-    if p.raft_holes and p.hole_radius > 0 and p.hole_interval > 0:
-        a = p.hole_interval
+    lay = hole_layout(p)
+    if lay is not None:
+        a, r = lay
         minx, miny, maxx, maxy = top.bounds
-        dx = a * math.sqrt(3) / 2
-        cs = []
-        for i in range(int((maxx - minx) / dx) + 2):
-            x = minx + i * dx
-            for j in range(int((maxy - miny) / a) + 2):
-                cs.append((x, miny + j * a + (a / 2 if i % 2 else 0)))
-        cs = np.array(cs)
+        cs = hole_centres((minx, miny), (maxx, maxy), a)
         from shapely import contains_xy
-        inner = bot.buffer(-(p.hole_radius + 0.5))
+        inner = bot.buffer(-(r + 0.3))
         cs = cs[contains_xy(inner, cs[:, 0], cs[:, 1])] if not inner.is_empty else cs[:0]
+        # a pillar that could not stand between holes keeps raft under it: that hole is left out
         feet = np.array([pl.foot[:2] for pl in ground])
-        # pillar feet stay on raft material: in arc.goo no pillar overlaps a hole by more than
-        # 4% of its section [SAMPLE]
-        clear = p.hole_radius + p.pillar_bottom_width / 2 - 0.05
-        if p.plat_connect:
-            clear = p.hole_radius + p.plat_connect_radius - 0.05
         if len(cs):
             d, _ = cKDTree(feet).query(cs)
-            cs = cs[d >= clear]
-        cyl = [m3.Manifold.cylinder(p.raft_height + 0.2, p.hole_radius, p.hole_radius, p.hole_edges)
+            cs = cs[d >= r + foot_radius(p) - 0.05]
+        cyl = [m3.Manifold.cylinder(p.raft_height + 0.2, r, r, p.hole_edges)
                .translate([float(x), float(y), -0.1]) for x, y in cs]
         if cyl:
             raft = raft - m3.Manifold.batch_boolean(cyl, m3.OpType.Add)
         holes = len(cyl)
     return raft, holes
-
-
-def lattice_outline(top, ground: list[Pillar], p: SupportParams):
-    """The lattice raft's footprint [GOOSLICER]: a rim inside the raft outline, a square grid of
-    bars every raftPitch, a pad under each pillar foot and a short bar from each pad to the
-    nearest grid line, so every pad is tied in. Open cells smaller than 1 mm² are filled (they
-    would only trap resin). Most of the outline is open, so the raft holds the plate where the
-    pillars stand and peels off easily."""
-    from shapely.geometry import LineString, MultiPolygon, Point, Polygon
-    from shapely.ops import unary_union
-    hb = p.raft_bar / 2
-    parts = [top.difference(top.buffer(-p.raft_rim, quad_segs=8))]
-    minx, miny, maxx, maxy = top.bounds
-    cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
-    a = p.raft_pitch
-    nx, ny = int((maxx - minx) / (2 * a)) + 1, int((maxy - miny) / (2 * a)) + 1
-    xs = cx + a * np.arange(-nx, nx + 1)
-    ys = cy + a * np.arange(-ny, ny + 1)
-    parts += [LineString([(x, miny - 1), (x, maxy + 1)]).buffer(hb, cap_style="flat") for x in xs]
-    parts += [LineString([(minx - 1, y), (maxx + 1, y)]).buffer(hb, cap_style="flat") for y in ys]
-    pad = (p.plat_connect_radius if p.plat_connect else p.pillar_bottom_width / 2) + 0.35
-    for pl in ground:
-        x, y = float(pl.foot[0]), float(pl.foot[1])
-        parts.append(Point(x, y).buffer(pad, quad_segs=6))
-        gx = xs[np.argmin(np.abs(xs - x))]
-        gy = ys[np.argmin(np.abs(ys - y))]
-        end = (gx, y) if abs(gx - x) <= abs(gy - y) else (x, gy)
-        if np.hypot(end[0] - x, end[1] - y) > 1e-6:
-            parts.append(LineString([(x, y), end]).buffer(hb, cap_style="flat"))
-    mat = unary_union(parts).intersection(top)
-    polys = list(mat.geoms) if isinstance(mat, MultiPolygon) else [mat] if isinstance(mat, Polygon) else \
-        [g for g in getattr(mat, "geoms", []) if isinstance(g, Polygon)]
-    out = [Polygon(q.exterior, [r for r in q.interiors if Polygon(r).area >= 1.0]) for q in polys if q.area > 0]
-    return unary_union(out)
-
-
-def _lattice(raft: m3.Manifold, top, ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
-    from shapely.geometry import MultiPolygon
-    shape = lattice_outline(top, ground, p)
-    polys = list(shape.geoms) if isinstance(shape, MultiPolygon) else [shape]
-    contours, holes = [], 0
-    for q in polys:
-        contours.append(np.asarray(q.exterior.coords)[:-1])
-        for r in q.interiors:
-            contours.append(np.asarray(r.coords)[:-1])
-            holes += 1
-    cs = m3.CrossSection(contours, m3.FillRule.EvenOdd)
-    prism = cs.extrude(p.raft_height + 0.2).translate([0.0, 0.0, -0.1])
-    return raft ^ prism, holes
 
 
 # ------------------------------------------------------------------------- island check
