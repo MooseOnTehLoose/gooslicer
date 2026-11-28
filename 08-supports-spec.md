@@ -43,6 +43,10 @@ Per contact:
 - **Raft outline:** the convex hull of pillar feet grown by `platOffset` + pillar radius **[SAMPLE]**: with arc.goo's own feet this is within 1% of its raft.
 - **Raft body:** `platHeight` thick, with the edge chamfered at `slotAngle`.
 - **Raft holes:** a hex grid at `holeInterval`, radius `holeRadius`, `holeEdgeNum` sides. Holes are kept inside the chamfered bottom and clear of pillar feet **[SAMPLE]**: in arc.goo no pillar covers more than 4% of a hole.
+- **GooSlicer changes (defaults) [GOOSLICER]:** SatelLite's output fused every pillar into one braced cage on a nearly solid raft, which is hard to remove. GooSlicer instead:
+  - joins braces Kruskal-style into groups of at most `brace_group` (4) pillars, shortest neighbours first, so the supports come off in small pieces (tree cross braces too);
+  - caps rod thickness at `brace_ratio` (0.55) × the pillar's bottom width (0.7 mm pillars: 0.385 mm rods instead of 0.8);
+  - makes the raft a lattice (`raft_style = "lattice"`): a `raft_rim` (1 mm) rim, `raft_bar` (0.8 mm) bars every `raft_pitch` (5 mm), a pad under each foot (radius + 0.35 mm) and a short bar from each pad to the nearest grid line; cells under 1 mm² are filled. On arc it covers 59% of the outline, against 88% with SatelLite's holes. `raft_style = "holes"` gives SatelLite's raft. `hasHole` off still gives a solid raft.
 - Each piece is a closed `manifold3d` solid. They are joined into one mesh as separate shells, not unioned (`join_solids`): slicing (manifold sections, non-zero fill), the island check and the 3D view all treat overlapping closed shells as their union. Unioning a typical support set took 1–2 s on every rebuild; joining takes a few ms (2026-11-24).
 
 ## 5. Unsupported-island check [GOOSLICER]

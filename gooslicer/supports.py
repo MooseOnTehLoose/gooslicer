@@ -57,6 +57,8 @@ class SupportParams:
     diamond_width: float = 7.0          # diamond.diamondWidth (max pillar spacing braced)
     edge_width: float = 0.8             # diamond.edgeWidth
     bracing: bool = True
+    brace_ratio: float = 0.55           # GooSlicer: rods at most this × the pillar width thick
+    brace_group: int = 4                # GooSlicer: most pillars braced together into one piece
     # plate connection (pillar foot)
     plat_connect: bool = False          # platConnect.hasPlatConnect
     plat_connect_radius: float = 4.0    # platConnect.radius
@@ -74,6 +76,10 @@ class SupportParams:
     hole_radius: float = 1.0            # holeRadius
     hole_interval: float = 3.0          # holeInterval
     hole_edges: int = 12                # holeEdgeNum
+    raft_style: str = "lattice"         # GooSlicer: "lattice" (open grid) or "holes" (SatelLite's hex holes)
+    raft_pitch: float = 5.0             # GooSlicer: lattice grid spacing
+    raft_bar: float = 0.8               # GooSlicer: lattice bar width
+    raft_rim: float = 1.0               # GooSlicer: lattice rim width
     # placement
     lift: float = 5.0                   # LiftHeight: model bottom above the plate
     # tree structure (script type 0); names OBSERVED, roles GOOSLICER (08 §8)
@@ -871,9 +877,10 @@ def build_tree_supports(model: trimesh.Trimesh, contacts: list[Contact], p: Supp
     return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes, trunks=len(roots))
 
 
-def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float) -> list[tuple[int, int]]:
-    """Minimum spanning tree over Delaunay neighbours no further apart than max_dist."""
-    from scipy.sparse import coo_matrix
+def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float, max_group: int = 0) -> list[tuple[int, int]]:
+    """Shortest Delaunay neighbours no further apart than max_dist, joined Kruskal-style into
+    groups of at most max_group pillars (0: no limit, one minimum spanning tree). Small groups
+    keep the supports in pieces that snap off one at a time instead of one fused cage."""
     if len(feet) < 2:
         return []
     xy = np.array([pl.foot[:2] for pl in feet])
@@ -891,10 +898,23 @@ def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float) -> list[t
     w = np.linalg.norm(xy[e[:, 0]] - xy[e[:, 1]], axis=1)
     ok = (w <= max_dist) & (w > min_dist)
     e, w = e[ok], w[ok]
-    if len(e) == 0:
-        return []
-    mst = minimum_spanning_tree(coo_matrix((w, (e[:, 0], e[:, 1])), shape=(len(feet), len(feet)))).tocoo()
-    return list(zip(mst.row.tolist(), mst.col.tolist()))
+    parent = list(range(len(feet)))
+    size = [1] * len(feet)
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    out = []
+    for k in np.argsort(w, kind="stable"):
+        a, b = int(e[k, 0]), int(e[k, 1])
+        ra, rb = find(a), find(b)
+        if ra == rb or (max_group > 0 and size[ra] + size[rb] > max_group):
+            continue
+        parent[rb] = ra
+        size[ra] += size[rb]
+        out.append((a, b))
+    return out
 
 
 def _cross_braces(feet: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
@@ -902,9 +922,9 @@ def _cross_braces(feet: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
     first at startHeight above the raft, then every crossInterval [names OBSERVED; layout
     GOOSLICER]."""
     rods = []
-    r = p.cross_width / 2
+    r = min(p.cross_width, p.brace_ratio * p.pillar_bottom_width) / 2
     tan = math.tan(math.radians(p.cross_angle))
-    for a, b in _brace_pairs(feet, p.cross_max_dist, p.pillar_bottom_width):
+    for a, b in _brace_pairs(feet, p.cross_max_dist, p.pillar_bottom_width, p.brace_group):
         A, B = feet[a], feet[b]
         d = float(np.linalg.norm(A.foot[:2] - B.foot[:2]))
         rise = d * tan
@@ -924,10 +944,10 @@ def _bracing(ground: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
     xy = np.array([pl.foot[:2] for pl in ground]) if ground else np.zeros((0, 2))
     top = np.array([pl.tip_end[2] for pl in ground])
     rods = []
-    r = p.edge_width / 2
+    r = min(p.edge_width, p.brace_ratio * p.pillar_bottom_width) / 2
     tan = math.tan(math.radians(p.diamond_angle))
     z0 = p.base_z + 0.5
-    for a, b in _brace_pairs(ground, p.diamond_width, p.edge_width):
+    for a, b in _brace_pairs(ground, p.diamond_width, p.edge_width, p.brace_group):
         d = float(np.linalg.norm(xy[a] - xy[b]))
         rise = d * tan
         zmax = min(top[a], top[b]) - 0.3
@@ -959,6 +979,8 @@ def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
     pts = [(x, y, 0.0) for x, y in bot.exterior.coords] + [(x, y, p.raft_height) for x, y in top.exterior.coords]
     raft = m3.Manifold.hull_points(pts)
     holes = 0
+    if p.raft_holes and p.raft_style == "lattice" and p.raft_pitch > p.raft_bar > 0:
+        return _lattice(raft, top, ground, p)
     if p.raft_holes and p.hole_radius > 0 and p.hole_interval > 0:
         a = p.hole_interval
         minx, miny, maxx, maxy = top.bounds
@@ -987,6 +1009,55 @@ def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
             raft = raft - m3.Manifold.batch_boolean(cyl, m3.OpType.Add)
         holes = len(cyl)
     return raft, holes
+
+
+def lattice_outline(top, ground: list[Pillar], p: SupportParams):
+    """The lattice raft's footprint [GOOSLICER]: a rim inside the raft outline, a square grid of
+    bars every raftPitch, a pad under each pillar foot and a short bar from each pad to the
+    nearest grid line, so every pad is tied in. Open cells smaller than 1 mm² are filled (they
+    would only trap resin). Most of the outline is open, so the raft holds the plate where the
+    pillars stand and peels off easily."""
+    from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+    from shapely.ops import unary_union
+    hb = p.raft_bar / 2
+    parts = [top.difference(top.buffer(-p.raft_rim, quad_segs=8))]
+    minx, miny, maxx, maxy = top.bounds
+    cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
+    a = p.raft_pitch
+    nx, ny = int((maxx - minx) / (2 * a)) + 1, int((maxy - miny) / (2 * a)) + 1
+    xs = cx + a * np.arange(-nx, nx + 1)
+    ys = cy + a * np.arange(-ny, ny + 1)
+    parts += [LineString([(x, miny - 1), (x, maxy + 1)]).buffer(hb, cap_style="flat") for x in xs]
+    parts += [LineString([(minx - 1, y), (maxx + 1, y)]).buffer(hb, cap_style="flat") for y in ys]
+    pad = (p.plat_connect_radius if p.plat_connect else p.pillar_bottom_width / 2) + 0.35
+    for pl in ground:
+        x, y = float(pl.foot[0]), float(pl.foot[1])
+        parts.append(Point(x, y).buffer(pad, quad_segs=6))
+        gx = xs[np.argmin(np.abs(xs - x))]
+        gy = ys[np.argmin(np.abs(ys - y))]
+        end = (gx, y) if abs(gx - x) <= abs(gy - y) else (x, gy)
+        if np.hypot(end[0] - x, end[1] - y) > 1e-6:
+            parts.append(LineString([(x, y), end]).buffer(hb, cap_style="flat"))
+    mat = unary_union(parts).intersection(top)
+    polys = list(mat.geoms) if isinstance(mat, MultiPolygon) else [mat] if isinstance(mat, Polygon) else \
+        [g for g in getattr(mat, "geoms", []) if isinstance(g, Polygon)]
+    out = [Polygon(q.exterior, [r for r in q.interiors if Polygon(r).area >= 1.0]) for q in polys if q.area > 0]
+    return unary_union(out)
+
+
+def _lattice(raft: m3.Manifold, top, ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
+    from shapely.geometry import MultiPolygon
+    shape = lattice_outline(top, ground, p)
+    polys = list(shape.geoms) if isinstance(shape, MultiPolygon) else [shape]
+    contours, holes = [], 0
+    for q in polys:
+        contours.append(np.asarray(q.exterior.coords)[:-1])
+        for r in q.interiors:
+            contours.append(np.asarray(r.coords)[:-1])
+            holes += 1
+    cs = m3.CrossSection(contours, m3.FillRule.EvenOdd)
+    prism = cs.extrude(p.raft_height + 0.2).translate([0.0, 0.0, -0.1])
+    return raft ^ prism, holes
 
 
 # ------------------------------------------------------------------------- island check

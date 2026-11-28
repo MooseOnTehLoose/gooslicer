@@ -70,7 +70,8 @@ def test_tee_auto_support_no_islands_watertight():
 
 
 def test_raft_outline_and_holes():
-    p = S.SupportParams()
+    from dataclasses import replace
+    p = replace(S.SupportParams(), raft_style="holes")       # SatelLite's hex holes
     big = _lifted(trimesh.creation.box((30, 30, 2)))
     _, res, islands = S.auto_support(big, p)
     assert islands == []
@@ -93,6 +94,40 @@ def test_raft_outline_and_holes():
     r = [np.linalg.norm(np.asarray(q) - (np.asarray(q).min(0) + np.asarray(q).max(0)) / 2, axis=1).max()
          for q in holes]
     assert np.allclose(r, p.hole_radius, atol=0.01)
+
+
+def test_lattice_raft_is_open_and_holds_every_foot():
+    """The default raft is a lattice: most of its outline is open, every pillar foot stands on
+    material, and it is one connected piece."""
+    from shapely.geometry import Point
+    p = S.SupportParams()
+    big = _lifted(trimesh.creation.box((30, 30, 2)))
+    _, res, islands = S.auto_support(big, p)
+    assert islands == [] and res.mesh.is_watertight
+    ground = [pl for pl in res.pillars if not pl.on_model]
+    top = S.raft_outline(ground, p)
+    lat = S.lattice_outline(top, ground, p)
+    assert lat.geom_type == "Polygon" and len(lat.interiors) == res.raft_holes > 10
+    assert lat.area < 0.75 * top.area
+    assert all(lat.contains(Point(pl.foot[:2])) for pl in ground)
+    from gooslicer.hollow import to_manifold
+    assert to_manifold(res.mesh).slice(0.25).area() == pytest.approx(lat.area, rel=0.08)
+
+
+def test_braces_are_thin_and_in_small_groups():
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    p = S.SupportParams()
+    big = _lifted(trimesh.creation.box((30, 30, 2)))
+    contacts = S.detect_contacts(big, p)
+    ground = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
+    pairs = S._brace_pairs(ground, p.diamond_width, p.edge_width, p.brace_group)
+    assert pairs
+    n = len(ground)
+    a, b = np.array(pairs).T
+    _, lab = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)
+    assert np.bincount(lab).max() <= p.brace_group
+    assert min(p.edge_width, p.brace_ratio * p.pillar_bottom_width) < p.pillar_bottom_width * 0.6
 
 
 def test_tight_gap_and_on_model_landing():
