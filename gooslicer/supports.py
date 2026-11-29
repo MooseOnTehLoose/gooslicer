@@ -66,7 +66,8 @@ class SupportParams:
     plat_connect_radius: float = 4.0    # platConnect.radius
     plat_connect_height: float = 2.0    # platConnect.height
     # filters
-    inner_support: bool = True          # EnableInnerSupport (supports landing on the model)
+    inner_support: bool = True          # EnableInnerSupport: supports may stand on the model. Off,
+                                        # every support starts on the bed (GooSlicer routes them)
     min_on_model_length: float = 1.0    # GooSlicer: shortest support allowed to land on the model
     max_tip_angle: float = 30.0         # steepest tip, ° from vertical (SatelLite's, 10 §5; name GooSlicer's)
     # raft (script 9)
@@ -358,7 +359,8 @@ class Pillar:
     tip_end: np.ndarray             # where the tip meets the pillar
     foot: np.ndarray                # bottom of the pillar
     on_model: bool                  # lands on the model instead of the raft
-    path: list | None = None        # tree: tip end → branch joints → foot (None = straight)
+    path: list | None = None        # tip end → branch joints → foot (None = straight)
+    route: bool = False             # the drop meets the model: reach the raft through a branch
 
 
 @dataclass
@@ -512,10 +514,10 @@ def plan_pillars(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPara
             rejected.append(c)
             continue
         if floor[i] > base:
-            if not p.inner_support or not floor_up[i]:
-                rejected.append(c)
-                continue
-            pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], floor[i]]), True))
+            if p.inner_support and floor_up[i]:
+                pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], floor[i]]), True))
+            else:                       # around the model to the raft (`group_columns`)
+                pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], base]), False, route=True))
         else:
             pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], base]), False))
     return pillars, rejected
@@ -553,7 +555,8 @@ def build_supports(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPa
     if not pillars:
         return SupportResult(None, [], rejected)
     on_model = [pl for pl in pillars if pl.on_model]
-    grounded, columns = group_columns(model, [pl for pl in pillars if not pl.on_model], p)
+    grounded, columns, stuck = group_columns(model, [pl for pl in pillars if not pl.on_model], p)
+    rejected = rejected + stuck
     pillars = on_model + grounded
     n = max(6, int(p.poly_edges))
     solids: list[m3.Manifold] = []
@@ -578,22 +581,27 @@ def build_supports(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPa
 
 
 BRANCH_RISE = 1.0       # a branch climbs at least this much per mm across (45°) [GOOSLICER]
+ROUTE_REACH = 20.0      # farthest a support blocked by the model goes sideways to reach the raft
 
 
-def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams) -> tuple[list[Pillar], list[Pillar]]:
+def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams):
     """Gather pillars that reach the raft into columns no closer than column_spacing [GOOSLICER].
     With raft holes the columns stand on the spots between holes (`pillar_spots`), so the hole
     grid stays whole. Tip ends are taken lowest first: each joins the nearest column within
     column_spacing through a straight branch rising at least 45°, else starts a new column at
-    the nearest free spot. A column's top sits low enough for every branch, its drop to the raft
-    and every branch must clear the model; a tip end that fits nowhere keeps its own straight
-    pillar. Returns (pillars with their paths, columns as pillars from column top to foot)."""
+    the nearest free spot. A column's top sits low enough for every branch; its drop to the raft
+    and every branch must clear the model. A tip end that fits nowhere keeps its own straight
+    pillar. A tip whose drop meets the model (`Pillar.route`) looks as far as ROUTE_REACH (and
+    its height allows) for a column or spot it can reach round the model; with none it is
+    given up. Returns (pillars with their paths, columns as pillars from column top to foot,
+    contacts given up)."""
     if not ground:
-        return [], []
+        return [], [], []
     base = p.base_z
     rb = p.pillar_top_width / 2
     E = np.array([pl.tip_end for pl in ground])
-    spots = pillar_spots(E[:, :2].min(0) - 4, E[:, :2].max(0) + 4, p)
+    far = ROUTE_REACH if any(pl.route for pl in ground) else 0.0
+    spots = pillar_spots(E[:, :2].min(0) - 4 - far, E[:, :2].max(0) + 4 + far, p)
     spot_tree = cKDTree(spots) if spots is not None and len(spots) else None
     sp = max(p.column_spacing, p.pillar_bottom_width + 0.4)
     tight = max(2 * foot_radius(p), p.pillar_bottom_width) + 0.25      # never closer than this
@@ -601,19 +609,36 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
     cxy: list[np.ndarray] = []
     ctop: list[float] = []
     members: list[list[int]] = []
+    stuck: list[Contact] = []
 
-    def drop_clear(top) -> bool:
-        dist, tri = rc.vertical(np.asarray(top)[None])
-        return tri[0] < 0 or top[2] - dist[0] <= base + 1e-3
+    def first_clear(e, tops) -> int:
+        """Index of the first top (in order) whose drop to the raft and branch from e are clear."""
+        if not len(tops):
+            return -1
+        dist, tri = rc.vertical(tops)
+        ok = (tri < 0) | (tops[:, 2] - dist <= base + 1e-3)
+        idx = np.flatnonzero(ok)
+        for k in range(0, len(idx), 16):
+            chunk = idx[k:k + 16]
+            straight = np.linalg.norm(tops[chunk] - e, axis=1) < 1e-6
+            good = straight.copy()
+            if (~straight).any():
+                good[~straight] = _segments_clear(model, np.tile(e, ((~straight).sum(), 1)),
+                                                  tops[chunk][~straight], rb)
+            if good.any():
+                return int(chunk[np.argmax(good)])
+        return -1
 
     for i in np.argsort(E[:, 2], kind="stable"):
         e = E[i]
+        routed = ground[i].route
+        reach = min(ROUTE_REACH, e[2] - base - 0.5) if routed else sp
         done = False
         if cxy:
             X = np.array(cxy)
             d = np.linalg.norm(X - e[:2], axis=1)
-            for c in np.argsort(d)[:4]:
-                if d[c] > sp:
+            for c in np.argsort(d)[:8 if routed else 4]:
+                if d[c] > reach:
                     break
                 t = min(ctop[c], e[2] - d[c] * BRANCH_RISE)
                 if t < base + 0.5:
@@ -628,29 +653,33 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
                 break
         if done:
             continue
-        cands = []
         if spot_tree is not None:
-            for k in spot_tree.query_ball_point(e[:2], sp):
-                cands.append(spots[k])
-            cands.sort(key=lambda q: float(np.linalg.norm(q - e[:2])))
+            cands = spots[spot_tree.query_ball_point(e[:2], reach)] if reach > 0 else np.zeros((0, 2))
+        elif routed and reach > 0:              # no holes: anywhere on a fine grid
+            g = np.arange(-reach, reach + 1e-9, 0.75)
+            gx, gy = np.meshgrid(g, g)
+            cands = e[:2] + np.column_stack([gx.ravel(), gy.ravel()])
         else:
-            cands = [e[:2].copy()]
+            cands = e[:2][None].copy()
+        cands = cands.reshape(-1, 2)
+        dc = np.linalg.norm(cands - e[:2], axis=1)
+        order = np.argsort(dc, kind="stable")
+        cands, dc = cands[order], dc[order]
+        tops = np.column_stack([cands, e[2] - dc * BRANCH_RISE])
+        keep = tops[:, 2] >= base + 0.5
         X = np.array(cxy) if cxy else np.zeros((0, 2))
+        gap = cKDTree(X).query(cands)[0] if len(X) else np.full(len(cands), np.inf)
         best = None
         for tier in (sp, tight):
-            for q in cands:
-                d = float(np.linalg.norm(q - e[:2]))
-                t = e[2] - d * BRANCH_RISE
-                if t < base + 0.5 or (len(X) and np.linalg.norm(X - q, axis=1).min() < tier - 1e-9):
-                    continue
-                top = np.r_[q, t]
-                if not drop_clear(top) or (d > 1e-6 and not _segment_clear(model, e, top, rb)):
-                    continue
-                best = top
-                break
-            if best is not None:
+            sel = np.flatnonzero(keep & (gap >= tier - 1e-9))
+            k = first_clear(e, tops[sel])
+            if k >= 0:
+                best = tops[sel[k]]
                 break
         if best is None:
+            if routed:
+                stuck.append(ground[i].contact)
+                continue
             best = e.copy()             # its own straight pillar, as planned
         cxy.append(best[:2].copy())
         ctop.append(float(best[2]))
@@ -665,7 +694,7 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
             pl = ground[j]
             path = [pl.tip_end, top, foot] if np.linalg.norm(pl.tip_end - top) > 1e-6 else None
             out.append(Pillar(pl.contact, pl.tip_end, foot, False, path))
-    return out, columns
+    return out, columns, stuck
 
 
 def _tip_solids(pl: Pillar, p: SupportParams, n: int) -> list[m3.Manifold]:
@@ -858,6 +887,8 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
     Returns (pillars, rejected, nodes, roots)."""
     import heapq
     pillars, rejected = plan_pillars(model, contacts, p)
+    rejected = rejected + [pl.contact for pl in pillars if pl.route]   # trees don't route yet
+    pillars = [pl for pl in pillars if not pl.route]
     ground = [i for i, pl in enumerate(pillars) if not pl.on_model]
     nodes = [_Node(pillars[i].tip_end.copy()) for i in ground]
     slope = {1: 30.0, 2: p.max_branch_angle}.get(int(p.tree_height_type), 45.0)   # ° from horizontal

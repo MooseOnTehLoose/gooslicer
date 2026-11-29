@@ -133,7 +133,7 @@ def test_braces_are_thin_and_in_small_groups():
     big = _lifted(trimesh.creation.box((30, 30, 2)))
     contacts = S.detect_contacts(big, p)
     planned = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
-    _, cols = S.group_columns(big, planned, p)
+    _, cols, _ = S.group_columns(big, planned, p)
     pairs = S._brace_pairs(cols, p.diamond_width, p.edge_width, p.brace_group)
     assert pairs
     n = len(cols)
@@ -508,3 +508,21 @@ def test_gpu_island_check_falls_back_to_the_cpu(monkeypatch):
     cpu = S.unsupported_islands([a, b])
     gpu = S.unsupported_islands([a, b], gpu=True)
     assert [(i.z, i.area, i.height) for i in gpu] == [(i.z, i.area, i.height) for i in cpu] and len(cpu) == 1
+
+
+def test_no_inner_support_routes_round_the_model():
+    # a slab high over a small block: with inner support off, tips above the block reach the raft
+    # through a branch round it instead of landing on it or being dropped
+    block = trimesh.creation.box((4, 4, 2), trimesh.transformations.translation_matrix((0, 0, 1)))
+    slab = trimesh.creation.box((16, 6, 2), trimesh.transformations.translation_matrix((0, 0, 9)))
+    m = _lifted(trimesh.util.concatenate([block, slab]))
+    p = S.SupportParams(inner_support=False)
+    contacts = S.detect_contacts(m, p)
+    planned, _ = S.plan_pillars(m, contacts, p)
+    routed = [pl for pl in planned if pl.route]
+    assert routed and not any(pl.on_model for pl in planned)
+    res = S.build_supports(m, contacts, p)
+    assert not any(pl.on_model for pl in res.pillars)
+    over = [pl for pl in res.pillars if pl.tip_end[2] > 10 and np.abs(pl.tip_end[:2]).max() < 1.5]
+    assert over and all(pl.path and np.abs(pl.path[1][:2]).max() > 2 for pl in over)
+    assert len(res.rejected) < len(routed)
