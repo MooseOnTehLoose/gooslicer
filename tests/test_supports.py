@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 import os
 from pathlib import Path
 
@@ -526,3 +527,21 @@ def test_no_inner_support_routes_round_the_model():
     over = [pl for pl in res.pillars if pl.tip_end[2] > 10 and np.abs(pl.tip_end[:2]).max() < 1.5]
     assert over and all(pl.path and np.abs(pl.path[1][:2]).max() > 2 for pl in over)
     assert len(res.rejected) < len(routed)
+
+
+@pytest.mark.parametrize("tree", [False, True])
+def test_raft_only_supports_touch_the_model_only_at_their_tips(tree):
+    # a slab over a block beside a wall: drops, branches and columns all keep off the model
+    block = trimesh.creation.box((4, 4, 2), trimesh.transformations.translation_matrix((0, 0, 1)))
+    slab = trimesh.creation.box((16, 6, 2), trimesh.transformations.translation_matrix((0, 0, 9)))
+    wall = trimesh.creation.box((1, 6, 8), trimesh.transformations.translation_matrix((9, 0, 5)))
+    m = _lifted(trimesh.util.concatenate([block, slab, wall]))
+    p = S.SupportParams.tree_defaults() if tree else S.SupportParams()
+    p = replace(p, inner_support=False)
+    contacts, res, _ = S.auto_support(m, p)
+    assert res.pillars and not any(pl.on_model for pl in res.pillars)
+    pts = trimesh.sample.sample_surface_even(res.mesh, 20000, seed=1)[0]
+    near = pts[trimesh.proximity.signed_distance(m, pts) > -0.05]
+    tips = np.array([c.point for c in contacts])
+    gap = np.linalg.norm(near[:, None] - tips[None], axis=2).min(1) if len(near) else np.zeros(0)
+    assert (gap < p.tip_length + 0.6).all()

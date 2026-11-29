@@ -504,6 +504,12 @@ def plan_pillars(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPara
     if len(ri):
         floor[ri] = E[ri, 2] - dist[ri]
         floor_up[ri] = rc.normals[tri[ri], 2] > 0.05          # landing on an upward surface
+    scrape = np.zeros(len(P), bool)     # raft only: a straight drop must keep its gap too
+    if not p.inner_support:
+        st = np.flatnonzero(ok & (floor <= base) & (E[:, 2] > base + 1e-3))
+        if len(st):
+            scrape[st] = ~_segments_clear(model, E[st], np.column_stack([E[st, :2], np.full(len(st), base)]),
+                                          bed_clearance(p), TIP_FREE)
     for i, c in enumerate(contacts):
         if hit_tip[i] < p.tip_length or (floor[i] > base and p.inner_support and floor_up[i]
                                          and E[i, 2] - floor[i] < p.min_on_model_length):
@@ -513,7 +519,7 @@ def plan_pillars(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPara
         if E[i, 2] <= base + 1e-3:
             rejected.append(c)
             continue
-        if floor[i] > base:
+        if floor[i] > base or scrape[i]:
             if p.inner_support and floor_up[i]:
                 pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], floor[i]]), True))
             else:                       # around the model to the raft (`group_columns`)
@@ -582,6 +588,14 @@ def build_supports(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPa
 
 BRANCH_RISE = 1.0       # a branch climbs at least this much per mm across (45°) [GOOSLICER]
 ROUTE_REACH = 20.0      # farthest a support blocked by the model goes sideways to reach the raft
+BED_GAP = 0.3           # raft only: air kept between a support's side and the model [GOOSLICER]
+TIP_FREE = 0.3          # ... except this far from the tip end, which sits by the surface
+
+
+def bed_clearance(p: SupportParams) -> float:
+    """Raft only (`inner_support` off): how far a support's centre line keeps from the model
+    so its side never touches it."""
+    return max(p.pillar_top_width, p.pillar_bottom_width) / 2 + BED_GAP
 
 
 def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams):
@@ -598,7 +612,9 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
     if not ground:
         return [], [], []
     base = p.base_z
-    rb = p.pillar_top_width / 2
+    strict = not p.inner_support            # nothing but the tips may come near the model
+    rb = bed_clearance(p) if strict else p.pillar_top_width / 2
+    free = TIP_FREE if strict else None
     E = np.array([pl.tip_end for pl in ground])
     far = ROUTE_REACH if any(pl.route for pl in ground) else 0.0
     spots = pillar_spots(E[:, :2].min(0) - 4 - far, E[:, :2].max(0) + 4 + far, p)
@@ -624,7 +640,12 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
             good = straight.copy()
             if (~straight).any():
                 good[~straight] = _segments_clear(model, np.tile(e, ((~straight).sum(), 1)),
-                                                  tops[chunk][~straight], rb)
+                                                  tops[chunk][~straight], rb, free)
+            if strict and good.any():       # the column's whole width clear down to the raft
+                g = np.flatnonzero(good & ~straight)
+                if len(g):
+                    t = tops[chunk[g]]
+                    good[g] = _segments_clear(model, t, np.column_stack([t[:, :2], np.full(len(g), base)]), rb, 0.0)
             if good.any():
                 return int(chunk[np.argmax(good)])
         return -1
@@ -645,7 +666,7 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
                     continue
                 top = np.r_[X[c], t]
                 A = [e] + ([E[j] for j in members[c]] if t < ctop[c] else [])
-                if not np.all(_segments_clear(model, np.array(A), np.tile(top, (len(A), 1)), rb)):
+                if not np.all(_segments_clear(model, np.array(A), np.tile(top, (len(A), 1)), rb, free)):
                     continue
                 ctop[c] = t
                 members[c].append(i)
@@ -766,6 +787,7 @@ def _samples(A: np.ndarray, B: np.ndarray, t0: float, t1: float, counts: np.ndar
     seg = np.repeat(np.arange(len(A)), counts)
     first = np.cumsum(counts) - counts
     k = np.arange(int(counts.sum())) - first[seg]
+    t0 = np.broadcast_to(np.asarray(t0, np.float64), (len(A),))[seg]
     t = t0 + (t1 - t0) * k / np.maximum(counts[seg] - 1, 1)
     return seg, A[seg] + t[:, None] * (B[seg] - A[seg])
 
@@ -798,9 +820,10 @@ def _crosses_many(rc, A: np.ndarray, B: np.ndarray) -> np.ndarray:
     return _any_per(seg, fwd, n) & _any_per(seg, back, n)
 
 
-def _segments_clear(model, A, B, clearance) -> np.ndarray:
+def _segments_clear(model, A, B, clearance, free: float | None = None) -> np.ndarray:
     """Per segment A[i]→B[i]: it does not pass through the model and keeps clearance[i] from
-    its surface except right at A[i] (a tip end may sit close to the surface).
+    its surface except right at A[i] (a tip end may sit close to the surface): the first
+    quarter, or with `free` only the first `free` mm (at most the quarter).
 
     The exact test: no crossing (`_crosses_many`), and points every 0.5 mm of the far three
     quarters clear of the surface, the end not inside. Two shortcuts with the same answers:
@@ -823,11 +846,12 @@ def _segments_clear(model, A, B, clearance) -> np.ndarray:
     h = rc.voxel
     idx = np.flatnonzero(todo)
     a, b, cc, LL = A[idx], B[idx], c[idx], L[idx]
-    seg, far = _samples(a, b, 0.25, 1.0, np.maximum(2, np.ceil(0.75 * LL / h).astype(np.int64) + 1))
+    f0 = np.full(len(idx), 0.25) if free is None else np.minimum(0.25, free / LL)
+    seg, far = _samples(a, b, f0, 1.0, np.maximum(2, np.ceil((1 - f0) * LL / h).astype(np.int64) + 1))
     sure = ~_any_per(seg, ~rc.far_outside(far, np.maximum(cc[seg] + h / 2, h)), len(idx))
     # certainly clear: only the quarter at a for crossings
     q = np.flatnonzero(sure)
-    ok[idx[q]] = ~_crosses_many(rc, a[q], a[q] + 0.25 * (b[q] - a[q]))
+    ok[idx[q]] = ~_crosses_many(rc, a[q], a[q] + f0[q, None] * (b[q] - a[q]))
     rest = np.flatnonzero(~sure)
     if not len(rest):
         return ok
@@ -852,7 +876,7 @@ def _segments_clear(model, A, B, clearance) -> np.ndarray:
     rest = rest[~cross]
     if not len(rest):
         return ok
-    pseg, pts = _samples(a[rest], b[rest], 0.25, 1.0, np.maximum(2, (LL[rest] / 0.5).astype(np.int64)))
+    pseg, pts = _samples(a[rest], b[rest], f0[rest], 1.0, np.maximum(2, (LL[rest] / 0.5).astype(np.int64)))
     near = np.zeros(len(pts), bool)
     pc = cc[rest][pseg]
     check = ~rc.far_outside(pts, pc)              # the others are certainly clear
@@ -896,7 +920,8 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
     base = p.base_z
     zmin_join = base + 1.0
     cap = base + p.max_branch_height if int(p.tree_height_type) == 1 else math.inf
-    clearance = p.branch_width / 2 + 0.1
+    strict = not p.inner_support            # raft only: nothing but the tips near the model
+    clearance = p.branch_width / 2 + (BED_GAP if strict else 0.1)
     top = max((nd.pos[2] for nd in nodes), default=base)
     reach = 2 * (min(top, cap) - zmin_join) * tan_a + 1e-6
     active = set(range(len(nodes)))
@@ -914,7 +939,7 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
         xy = np.array([nd.pos[:2] for nd in nodes])
         for i, j in cKDTree(xy).query_pairs(reach):
             push(i, j)
-    trunk_clear = p.pillar_bottom_width / 2 + 0.1
+    trunk_clear = bed_clearance(p) if strict else p.pillar_bottom_width / 2 + 0.1
     good: dict = {}                     # (i, j) → the merge is allowed (depends only on i, j)
 
     def judge(batch):
@@ -929,7 +954,7 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
                 if np.linalg.norm(q - m) > 1e-6:
                     A.append(q), B.append(m), C.append(clearance), owner.append(k)
             A.append(m), B.append(np.array([m[0], m[1], base])), C.append(trunk_clear), owner.append(k)
-        clear = _segments_clear(model, np.array(A), np.array(B), np.array(C))
+        clear = _segments_clear(model, np.array(A), np.array(B), np.array(C), TIP_FREE if strict else None)
         bad = np.zeros(len(batch), bool)
         bad[np.array(owner)[~clear]] = True
         for k, e in enumerate(batch):
