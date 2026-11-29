@@ -454,6 +454,7 @@ def test_segment_check_shortcuts_change_no_answer(monkeypatch):
     fast = S._segments_clear(m, A, B, C)
     monkeypatch.setattr(Caster, "far_outside", lambda self, P, need: np.zeros(len(np.atleast_2d(P)), bool))
     monkeypatch.setattr(Caster, "maybe_inside", lambda self, P: np.zeros(len(np.atleast_2d(P)), bool))
+    monkeypatch.setattr(Caster, "surely_near", lambda self, P, need: np.zeros(len(np.atleast_2d(P)), bool))
     exact = S._segments_clear(m, A, B, C)
     assert (fast == exact).all()
     assert fast.any() and (~fast).any()

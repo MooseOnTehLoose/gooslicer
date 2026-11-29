@@ -634,8 +634,10 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
         dist, tri = rc.vertical(tops)
         ok = (tri < 0) | (tops[:, 2] - dist <= base + 1e-3)
         idx = np.flatnonzero(ok)
-        for k in range(0, len(idx), 16):
-            chunk = idx[k:k + 16]
+        k, n = 0, 16
+        while k < len(idx):                 # nearest first, in growing batches
+            chunk = idx[k:k + n]
+            k, n = k + n, min(2 * n, 256)
             straight = np.linalg.norm(tops[chunk] - e, axis=1) < 1e-6
             good = straight.copy()
             if (~straight).any():
@@ -691,12 +693,14 @@ def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams
         X = np.array(cxy) if cxy else np.zeros((0, 2))
         gap = cKDTree(X).query(cands)[0] if len(X) else np.full(len(cands), np.inf)
         best = None
-        for tier in (sp, tight):
-            sel = np.flatnonzero(keep & (gap >= tier - 1e-9))
+        tried = np.zeros(len(cands), bool)
+        for tier in (sp, tight):            # the tight tier needn't try again what failed
+            sel = np.flatnonzero(keep & (gap >= tier - 1e-9) & ~tried)
             k = first_clear(e, tops[sel])
             if k >= 0:
                 best = tops[sel[k]]
                 break
+            tried[sel] = True
         if best is None:
             if routed:
                 stuck.append(ground[i].contact)
@@ -847,6 +851,16 @@ def _segments_clear(model, A, B, clearance, free: float | None = None) -> np.nda
     idx = np.flatnonzero(todo)
     a, b, cc, LL = A[idx], B[idx], c[idx], L[idx]
     f0 = np.full(len(idx), 0.25) if free is None else np.minimum(0.25, free / LL)
+    # certainly too close: one of the exact test's points (below) is, by the grid's upper bound
+    cnt = np.maximum(2, (LL / 0.5).astype(np.int64))
+    pseg, pts = _samples(a, b, f0, 1.0, cnt)
+    close = _any_per(pseg, rc.surely_near(pts, cc[pseg]), len(idx))
+    if close.any():
+        ok[idx[close]] = False
+        keep = ~close
+        if not keep.any():
+            return ok
+        idx, a, b, cc, LL, f0 = idx[keep], a[keep], b[keep], cc[keep], LL[keep], f0[keep]
     seg, far = _samples(a, b, f0, 1.0, np.maximum(2, np.ceil((1 - f0) * LL / h).astype(np.int64) + 1))
     sure = ~_any_per(seg, ~rc.far_outside(far, np.maximum(cc[seg] + h / 2, h)), len(idx))
     # certainly clear: only the quarter at a for crossings

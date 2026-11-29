@@ -362,6 +362,26 @@ class Caster:
         out[~inside] = gap[~inside] >= need[~inside]
         return out
 
+    def surely_near(self, points, need) -> np.ndarray:
+        """Points certainly closer than `need` (one value, or one per point) to the surface
+        (False means: not certain). The upper bound: a surface voxel holds a surface sample, so
+        a point is at most its voxel's centre-to-centre distance and two half diagonals from one."""
+        P = np.atleast_2d(np.asarray(points, np.float64))
+        need = np.broadcast_to(np.asarray(need, np.float64), (len(P),))
+        if not self.n:
+            return np.zeros(len(P), bool)
+        if self._dist is None:
+            self._dist = self._distance_grid()
+        org, h, dist, air = self._dist
+        v = np.floor((P - org) / h).astype(np.int64)
+        ok = np.all((v >= 0) & (v < np.array(dist.shape)), axis=1)
+        out = np.zeros(len(P), bool)
+        vi = v[ok]
+        # `dist` is centre to centre less h*sqrt 3 + step/sqrt 3 (step = h/2): undo, add h*sqrt 3
+        slack = 2 * h * np.sqrt(3) + h / (2 * np.sqrt(3))
+        out[ok] = dist[vi[:, 0], vi[:, 1], vi[:, 2]] + slack < need[ok]
+        return out
+
     def maybe_inside(self, points) -> np.ndarray:
         """Points off the surface (by the grid's bound) and not in the open air: inside the
         model, in a sealed cavity, or in a pocket the grid closed off. A hint for which points
