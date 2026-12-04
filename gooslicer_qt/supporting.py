@@ -69,7 +69,7 @@ TIP_FIELDS = {
     "tip_ball_diameter": (float, 0.05, 5.0), "max_tip_angle": (float, 0.0, 85.0),
     "bot_tip_shape": (str, None, None), "bot_top_width": (float, 0.05, 5.0),
     "bot_in_part": (float, 0.0, 2.0), "bot_ball": (bool, None, None),
-    "bot_ball_diameter": (float, 0.05, 5.0),
+    "bot_ball_diameter": (float, 0.05, 5.0), "inner_support": (bool, None, None),
 }
 TIPS_KEY = "supportTips"
 
@@ -117,6 +117,8 @@ def tip_summary(p: S.SupportParams, custom: bool) -> str:
     txt = f"{TIP_SHAPE_LABELS.get(p.tip_shape, p.tip_shape)}, {p.tip_top_width:g} mm"
     if p.tip_ball:
         txt += f", break point {p.tip_ball_diameter:g} mm"
+    if not p.inner_support:
+        txt += ", from the raft only"
     return txt + (" (custom)" if custom else "")
 
 
@@ -152,10 +154,16 @@ class TipSettingsDialog(QDialog):
         bot = QGroupBox("Base tip (supports that land on the model)")
         lay.addWidget(bot)
         g = QFormLayout(bot)
+        stand = QCheckBox("Supports may stand on the model")
+        stand.setToolTip("Off: every support starts on the raft. One that would land on the model "
+                         "branches round it to the raft, or is left out if it can't")
+        g.addRow(stand)
+        self.w["inner_support"] = stand
         self._shape(g, "bot_tip_shape", "Shape", "Shape of the tip where a support stands on the model")
         self._num(g, "bot_top_width", "Contact diameter", " mm", "Width where it touches the model")
         self._num(g, "bot_in_part", "Penetration", " mm", "How far it sinks into the model")
         self._ball(g, "bot_ball", "bot_ball_diameter")
+        stand.toggled.connect(self._stand_toggled)
         self.set_values(apply_tips(base, tips))
         self.reset_btn = QPushButton("Use template values")
         self.reset_btn.setToolTip("Clear every change and use the support type's own tip values")
@@ -218,6 +226,13 @@ class TipSettingsDialog(QDialog):
                 wd.setValue(float(v))
         for k in ("tip_ball", "bot_ball"):
             self.w[k + "_diameter"].setEnabled(self.w[k].isChecked())
+        self._stand_toggled(self.w["inner_support"].isChecked())
+
+    def _stand_toggled(self, on: bool) -> None:
+        """The base tip settings only matter while supports may stand on the model."""
+        for k in ("bot_tip_shape", "bot_top_width", "bot_in_part", "bot_ball"):
+            self.w[k].setEnabled(on)
+        self.w["bot_ball_diameter"].setEnabled(on and self.w["bot_ball"].isChecked())
 
     def values(self) -> dict:
         out = {}

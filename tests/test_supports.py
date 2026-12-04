@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 import os
 from pathlib import Path
 
@@ -93,6 +94,54 @@ def test_raft_outline_and_holes():
     r = [np.linalg.norm(np.asarray(q) - (np.asarray(q).min(0) + np.asarray(q).max(0)) / 2, axis=1).max()
          for q in holes]
     assert np.allclose(r, p.hole_radius, atol=0.01)
+
+
+def test_tips_share_spaced_columns_between_raft_holes():
+    """Close tips share columns no closer than column_spacing (or the tight fallback); the
+    columns stand on the spots between holes of one even grid, and every hole is kept."""
+    from scipy.spatial import cKDTree
+    p = S.SupportParams()
+    big = _lifted(trimesh.creation.box((30, 30, 2)))
+    contacts = S.detect_contacts(big, p)
+    planned = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
+    res = S.build_supports(big, contacts, p)
+    assert res.mesh.is_watertight
+    ground = [pl for pl in res.pillars if not pl.on_model]
+    assert len(ground) == len(planned) and res.trunks < 0.6 * len(planned)
+    feet = np.unique(np.round([pl.foot[:2] for pl in ground], 6), axis=0)
+    assert len(feet) == res.trunks
+    d, _ = cKDTree(feet).query(feet, 2)
+    assert d[:, 1].min() >= 2 * S.foot_radius(p) + 0.25 - 1e-6
+    spots = S.pillar_spots(feet.min(0) - 4, feet.max(0) + 4, p)
+    ds, _ = cKDTree(spots).query(feet)
+    assert ds.max() < 1e-6
+    for pl in ground:                       # branches rise at least 45° to the column top
+        if pl.path:
+            a, b = pl.path[0], pl.path[1]
+            assert a[2] - b[2] >= np.linalg.norm(a[:2] - b[:2]) * S.BRANCH_RISE - 1e-6
+    a, r = S.hole_layout(p)
+    top = S.raft_outline([pl for pl in ground], p)
+    cs = S.hole_centres(top.bounds[:2], top.bounds[2:], a)
+    from shapely import contains_xy
+    inner = top.buffer(-(p.raft_height / np.tan(np.radians(p.raft_slot_angle))) - (r + 0.3))
+    assert res.raft_holes == contains_xy(inner, cs[:, 0], cs[:, 1]).sum() > 10
+
+
+def test_braces_are_thin_and_in_small_groups():
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    p = S.SupportParams()
+    big = _lifted(trimesh.creation.box((30, 30, 2)))
+    contacts = S.detect_contacts(big, p)
+    planned = [pl for pl in S.plan_pillars(big, contacts, p)[0] if not pl.on_model]
+    _, cols, _ = S.group_columns(big, planned, p)
+    pairs = S._brace_pairs(cols, p.diamond_width, p.edge_width, p.brace_group)
+    assert pairs
+    n = len(cols)
+    a, b = np.array(pairs).T
+    _, lab = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)
+    assert np.bincount(lab).max() <= p.brace_group
+    assert min(p.edge_width, p.brace_ratio * p.pillar_bottom_width) < p.pillar_bottom_width * 0.6
 
 
 def test_tight_gap_and_on_model_landing():
@@ -252,7 +301,7 @@ def test_joined_support_mesh_slices_like_the_union():
 
     from gooslicer.slicer import _Body
     model = trimesh.creation.icosphere(3, radius=8)
-    model.apply_translation([0, 0, 15])
+    model.apply_translation([0, 0, 22])                   # tall enough for braces between columns
     p = S.SupportParams()
     res = S.build_supports(model, S.detect_contacts(model, p), p)
     assert res.mesh is not None and len(res.pillars) > 5 and res.braces > 0
@@ -405,6 +454,7 @@ def test_segment_check_shortcuts_change_no_answer(monkeypatch):
     fast = S._segments_clear(m, A, B, C)
     monkeypatch.setattr(Caster, "far_outside", lambda self, P, need: np.zeros(len(np.atleast_2d(P)), bool))
     monkeypatch.setattr(Caster, "maybe_inside", lambda self, P: np.zeros(len(np.atleast_2d(P)), bool))
+    monkeypatch.setattr(Caster, "surely_near", lambda self, P, need: np.zeros(len(np.atleast_2d(P)), bool))
     exact = S._segments_clear(m, A, B, C)
     assert (fast == exact).all()
     assert fast.any() and (~fast).any()
@@ -460,3 +510,39 @@ def test_gpu_island_check_falls_back_to_the_cpu(monkeypatch):
     cpu = S.unsupported_islands([a, b])
     gpu = S.unsupported_islands([a, b], gpu=True)
     assert [(i.z, i.area, i.height) for i in gpu] == [(i.z, i.area, i.height) for i in cpu] and len(cpu) == 1
+
+
+def test_no_inner_support_routes_round_the_model():
+    # a slab high over a small block: with inner support off, tips above the block reach the raft
+    # through a branch round it instead of landing on it or being dropped
+    block = trimesh.creation.box((4, 4, 2), trimesh.transformations.translation_matrix((0, 0, 1)))
+    slab = trimesh.creation.box((16, 6, 2), trimesh.transformations.translation_matrix((0, 0, 9)))
+    m = _lifted(trimesh.util.concatenate([block, slab]))
+    p = S.SupportParams(inner_support=False)
+    contacts = S.detect_contacts(m, p)
+    planned, _ = S.plan_pillars(m, contacts, p)
+    routed = [pl for pl in planned if pl.route]
+    assert routed and not any(pl.on_model for pl in planned)
+    res = S.build_supports(m, contacts, p)
+    assert not any(pl.on_model for pl in res.pillars)
+    over = [pl for pl in res.pillars if pl.tip_end[2] > 10 and np.abs(pl.tip_end[:2]).max() < 1.5]
+    assert over and all(pl.path and np.abs(pl.path[1][:2]).max() > 2 for pl in over)
+    assert len(res.rejected) < len(routed)
+
+
+@pytest.mark.parametrize("tree", [False, True])
+def test_raft_only_supports_touch_the_model_only_at_their_tips(tree):
+    # a slab over a block beside a wall: drops, branches and columns all keep off the model
+    block = trimesh.creation.box((4, 4, 2), trimesh.transformations.translation_matrix((0, 0, 1)))
+    slab = trimesh.creation.box((16, 6, 2), trimesh.transformations.translation_matrix((0, 0, 9)))
+    wall = trimesh.creation.box((1, 6, 8), trimesh.transformations.translation_matrix((9, 0, 5)))
+    m = _lifted(trimesh.util.concatenate([block, slab, wall]))
+    p = S.SupportParams.tree_defaults() if tree else S.SupportParams()
+    p = replace(p, inner_support=False)
+    contacts, res, _ = S.auto_support(m, p)
+    assert res.pillars and not any(pl.on_model for pl in res.pillars)
+    pts = trimesh.sample.sample_surface_even(res.mesh, 20000, seed=1)[0]
+    near = pts[trimesh.proximity.signed_distance(m, pts) > -0.05]
+    tips = np.array([c.point for c in contacts])
+    gap = np.linalg.norm(near[:, None] - tips[None], axis=2).min(1) if len(near) else np.zeros(0)
+    assert (gap < p.tip_length + 0.6).all()

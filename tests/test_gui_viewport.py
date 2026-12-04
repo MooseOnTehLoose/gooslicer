@@ -411,17 +411,31 @@ def test_plate_see_through_and_supports_half_transparent(app, win):
     def at(p):
         im = vp.grabFramebuffer()
         return im.pixelColor(int(p.x() * dpr), int(p.y() * dpr))
-    half = at(pt)
-    assert half.alpha() == 255          # blending keeps the view opaque (the window must not show through)
+    solid = at(pt)                      # opaque by default
     old = QColor(vp.colors["support"])
-    vp.colors["support"].setAlphaF(1.0)
+    vp.colors["support"].setAlphaF(0.5)
     vp.update()
     pump(app)
-    solid = at(pt)
-    vp.colors["support"] = old
+    half = at(pt)
+    assert half.alpha() == 255          # blending keeps the view opaque (the window must not show through)
     # half of the support's colour plus half of the dark background behind it
     assert abs(half.blueF() - (solid.blueF() + 0.19) / 2) < 0.04 and half.blueF() < solid.blueF() - 0.15
     assert solid.blueF() > solid.redF() + 0.3 and solid.blueF() > solid.greenF() + 0.2      # blue supports
+
+    # see-through supports show only their nearest surface: a pillar in front of another looks
+    # the same as one alone (blending every layer turned a forest of pillars into one blue mass)
+    low = trimesh.creation.box((30, 30, 2))
+    low.apply_translation((0, 0, 1))
+    high = trimesh.creation.box((10, 10, 2))
+    high.apply_translation((-5, -5, 6))
+    vp.extra_meshes = lambda: [(low, np.eye(4)), (high, np.eye(4))]
+    vp.colors["support"].setAlphaF(0.5)
+    vp.update()
+    pump(app)
+    front = at(project(vp, [-5, -5, 7]))          # over both boxes
+    one = at(project(vp, [8, 8, 2]))              # over the low box alone
+    vp.colors["support"] = old
+    assert abs(front.blueF() - one.blueF()) < 0.04 and abs(front.redF() - one.redF()) < 0.04
     vp.extra_meshes = lambda: []
 
     # guide lines: white where nothing hides them

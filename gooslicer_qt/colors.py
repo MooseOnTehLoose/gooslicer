@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QHBoxLayo
 VIEW_COLORS = (
     ("model", "Models", (0.55, 0.70, 0.78), 1.0, "Parts that aren't selected"),
     ("selected", "Selected models", (0.98, 0.62, 0.20), 1.0, "Selected parts"),
-    ("support", "Supports", (0.22, 0.48, 0.96), 0.5, "Supports and raft (see-through by default, so "
-                                                    "the model shows behind them)"),
+    ("support", "Supports", (0.22, 0.48, 0.96), 1.0, "Supports and raft (raise the transparency to "
+                                                    "see the model behind them)"),
     ("flaw", "Flaw lines and labels", (1.0, 1.0, 1.0), 1.0,
      "The lines from unsupported islands, sealed cavities and suction cups to the edge of the "
      "build area, and the text of their labels"),

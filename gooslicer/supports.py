@@ -57,12 +57,17 @@ class SupportParams:
     diamond_width: float = 7.0          # diamond.diamondWidth (max pillar spacing braced)
     edge_width: float = 0.8             # diamond.edgeWidth
     bracing: bool = True
+    brace_ratio: float = 0.55           # GooSlicer: rods at most this × the pillar width thick
+    brace_group: int = 4                # GooSlicer: most pillars braced together into one piece
+    column_spacing: float = 2.5         # GooSlicer: nearest two pillars to the raft may stand (centres);
+                                        # tips closer together share a pillar through short branches
     # plate connection (pillar foot)
     plat_connect: bool = False          # platConnect.hasPlatConnect
     plat_connect_radius: float = 4.0    # platConnect.radius
     plat_connect_height: float = 2.0    # platConnect.height
     # filters
-    inner_support: bool = True          # EnableInnerSupport (supports landing on the model)
+    inner_support: bool = True          # EnableInnerSupport: supports may stand on the model. Off,
+                                        # every support starts on the bed (GooSlicer routes them)
     min_on_model_length: float = 1.0    # GooSlicer: shortest support allowed to land on the model
     max_tip_angle: float = 30.0         # steepest tip, ° from vertical (SatelLite's, 10 §5; name GooSlicer's)
     # raft (script 9)
@@ -354,7 +359,8 @@ class Pillar:
     tip_end: np.ndarray             # where the tip meets the pillar
     foot: np.ndarray                # bottom of the pillar
     on_model: bool                  # lands on the model instead of the raft
-    path: list | None = None        # tree: tip end → branch joints → foot (None = straight)
+    path: list | None = None        # tip end → branch joints → foot (None = straight)
+    route: bool = False             # the drop meets the model: reach the raft through a branch
 
 
 @dataclass
@@ -364,7 +370,7 @@ class SupportResult:
     rejected: list[Contact] = field(default_factory=list)
     braces: int = 0
     raft_holes: int = 0
-    trunks: int = 0                 # tree: vertical trunks to the raft (EVO: 0)
+    trunks: int = 0                 # columns (EVO) or trunks (tree) standing on the raft
 
 
 def join_solids(solids: list[m3.Manifold]) -> trimesh.Trimesh | None:
@@ -498,6 +504,12 @@ def plan_pillars(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPara
     if len(ri):
         floor[ri] = E[ri, 2] - dist[ri]
         floor_up[ri] = rc.normals[tri[ri], 2] > 0.05          # landing on an upward surface
+    scrape = np.zeros(len(P), bool)     # raft only: a straight drop must keep its gap too
+    if not p.inner_support:
+        st = np.flatnonzero(ok & (floor <= base) & (E[:, 2] > base + 1e-3))
+        if len(st):
+            scrape[st] = ~_segments_clear(model, E[st], np.column_stack([E[st, :2], np.full(len(st), base)]),
+                                          bed_clearance(p), TIP_FREE)
     for i, c in enumerate(contacts):
         if hit_tip[i] < p.tip_length or (floor[i] > base and p.inner_support and floor_up[i]
                                          and E[i, 2] - floor[i] < p.min_on_model_length):
@@ -507,11 +519,11 @@ def plan_pillars(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPara
         if E[i, 2] <= base + 1e-3:
             rejected.append(c)
             continue
-        if floor[i] > base:
-            if not p.inner_support or not floor_up[i]:
-                rejected.append(c)
-                continue
-            pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], floor[i]]), True))
+        if floor[i] > base or scrape[i]:
+            if p.inner_support and floor_up[i]:
+                pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], floor[i]]), True))
+            else:                       # around the model to the raft (`group_columns`)
+                pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], base]), False, route=True))
         else:
             pillars.append(Pillar(c, E[i], np.array([E[i, 0], E[i, 1], base]), False))
     return pillars, rejected
@@ -548,19 +560,166 @@ def build_supports(model: trimesh.Trimesh, contacts: list[Contact], p: SupportPa
     pillars, rejected = plan_pillars(model, contacts, p)
     if not pillars:
         return SupportResult(None, [], rejected)
+    on_model = [pl for pl in pillars if pl.on_model]
+    grounded, columns, stuck = group_columns(model, [pl for pl in pillars if not pl.on_model], p)
+    rejected = rejected + stuck
+    pillars = on_model + grounded
     n = max(6, int(p.poly_edges))
     solids: list[m3.Manifold] = []
-    for pl in pillars:
+    for pl in on_model:
         solids += _tip_solids(pl, p, n)
         solids += _pillar_solids(pl, p, n)
-    ground = [pl for pl in pillars if not pl.on_model]
-    braces = _bracing(ground, p) if p.bracing else []
+    rt = p.pillar_top_width / 2
+    for pl in grounded:
+        solids += _tip_solids(pl, p, n)
+        if pl.path and len(pl.path) == 3:            # branch from the tip end over to its column
+            solids.append(_frustum(pl.path[0], pl.path[1], rt, rt, n))
+    for col in columns:
+        solids += _pillar_solids(col, p, n)
+        solids.append(_sphere(col.tip_end, rt, n))
+    braces = _bracing(columns, p) if p.bracing else []
     solids += braces
     holes = 0
-    if p.raft and ground:
-        raft, holes = _raft(ground, p)
+    if p.raft and columns:
+        raft, holes = _raft(columns, p)
         solids.append(raft)
-    return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes)
+    return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes, trunks=len(columns))
+
+
+BRANCH_RISE = 1.0       # a branch climbs at least this much per mm across (45°) [GOOSLICER]
+ROUTE_REACH = 20.0      # farthest a support blocked by the model goes sideways to reach the raft
+BED_GAP = 0.3           # raft only: air kept between a support's side and the model [GOOSLICER]
+TIP_FREE = 0.3          # ... except this far from the tip end, which sits by the surface
+
+
+def bed_clearance(p: SupportParams) -> float:
+    """Raft only (`inner_support` off): how far a support's centre line keeps from the model
+    so its side never touches it."""
+    return max(p.pillar_top_width, p.pillar_bottom_width) / 2 + BED_GAP
+
+
+def group_columns(model: trimesh.Trimesh, ground: list[Pillar], p: SupportParams):
+    """Gather pillars that reach the raft into columns no closer than column_spacing [GOOSLICER].
+    With raft holes the columns stand on the spots between holes (`pillar_spots`), so the hole
+    grid stays whole. Tip ends are taken lowest first: each joins the nearest column within
+    column_spacing through a straight branch rising at least 45°, else starts a new column at
+    the nearest free spot. A column's top sits low enough for every branch; its drop to the raft
+    and every branch must clear the model. A tip end that fits nowhere keeps its own straight
+    pillar. A tip whose drop meets the model (`Pillar.route`) looks as far as ROUTE_REACH (and
+    its height allows) for a column or spot it can reach round the model; with none it is
+    given up. Returns (pillars with their paths, columns as pillars from column top to foot,
+    contacts given up)."""
+    if not ground:
+        return [], [], []
+    base = p.base_z
+    strict = not p.inner_support            # nothing but the tips may come near the model
+    rb = bed_clearance(p) if strict else p.pillar_top_width / 2
+    free = TIP_FREE if strict else None
+    E = np.array([pl.tip_end for pl in ground])
+    far = ROUTE_REACH if any(pl.route for pl in ground) else 0.0
+    spots = pillar_spots(E[:, :2].min(0) - 4 - far, E[:, :2].max(0) + 4 + far, p)
+    spot_tree = cKDTree(spots) if spots is not None and len(spots) else None
+    sp = max(p.column_spacing, p.pillar_bottom_width + 0.4)
+    tight = max(2 * foot_radius(p), p.pillar_bottom_width) + 0.25      # never closer than this
+    rc = caster(model)
+    cxy: list[np.ndarray] = []
+    ctop: list[float] = []
+    members: list[list[int]] = []
+    stuck: list[Contact] = []
+
+    def first_clear(e, tops) -> int:
+        """Index of the first top (in order) whose drop to the raft and branch from e are clear."""
+        if not len(tops):
+            return -1
+        dist, tri = rc.vertical(tops)
+        ok = (tri < 0) | (tops[:, 2] - dist <= base + 1e-3)
+        idx = np.flatnonzero(ok)
+        k, n = 0, 16
+        while k < len(idx):                 # nearest first, in growing batches
+            chunk = idx[k:k + n]
+            k, n = k + n, min(2 * n, 256)
+            straight = np.linalg.norm(tops[chunk] - e, axis=1) < 1e-6
+            good = straight.copy()
+            if (~straight).any():
+                good[~straight] = _segments_clear(model, np.tile(e, ((~straight).sum(), 1)),
+                                                  tops[chunk][~straight], rb, free)
+            if strict and good.any():       # the column's whole width clear down to the raft
+                g = np.flatnonzero(good & ~straight)
+                if len(g):
+                    t = tops[chunk[g]]
+                    good[g] = _segments_clear(model, t, np.column_stack([t[:, :2], np.full(len(g), base)]), rb, 0.0)
+            if good.any():
+                return int(chunk[np.argmax(good)])
+        return -1
+
+    for i in np.argsort(E[:, 2], kind="stable"):
+        e = E[i]
+        routed = ground[i].route
+        reach = min(ROUTE_REACH, e[2] - base - 0.5) if routed else sp
+        done = False
+        if cxy:
+            X = np.array(cxy)
+            d = np.linalg.norm(X - e[:2], axis=1)
+            for c in np.argsort(d)[:8 if routed else 4]:
+                if d[c] > reach:
+                    break
+                t = min(ctop[c], e[2] - d[c] * BRANCH_RISE)
+                if t < base + 0.5:
+                    continue
+                top = np.r_[X[c], t]
+                A = [e] + ([E[j] for j in members[c]] if t < ctop[c] else [])
+                if not np.all(_segments_clear(model, np.array(A), np.tile(top, (len(A), 1)), rb, free)):
+                    continue
+                ctop[c] = t
+                members[c].append(i)
+                done = True
+                break
+        if done:
+            continue
+        if spot_tree is not None:
+            cands = spots[spot_tree.query_ball_point(e[:2], reach)] if reach > 0 else np.zeros((0, 2))
+        elif routed and reach > 0:              # no holes: anywhere on a fine grid
+            g = np.arange(-reach, reach + 1e-9, 0.75)
+            gx, gy = np.meshgrid(g, g)
+            cands = e[:2] + np.column_stack([gx.ravel(), gy.ravel()])
+        else:
+            cands = e[:2][None].copy()
+        cands = cands.reshape(-1, 2)
+        dc = np.linalg.norm(cands - e[:2], axis=1)
+        order = np.argsort(dc, kind="stable")
+        cands, dc = cands[order], dc[order]
+        tops = np.column_stack([cands, e[2] - dc * BRANCH_RISE])
+        keep = tops[:, 2] >= base + 0.5
+        X = np.array(cxy) if cxy else np.zeros((0, 2))
+        gap = cKDTree(X).query(cands)[0] if len(X) else np.full(len(cands), np.inf)
+        best = None
+        tried = np.zeros(len(cands), bool)
+        for tier in (sp, tight):            # the tight tier needn't try again what failed
+            sel = np.flatnonzero(keep & (gap >= tier - 1e-9) & ~tried)
+            k = first_clear(e, tops[sel])
+            if k >= 0:
+                best = tops[sel[k]]
+                break
+            tried[sel] = True
+        if best is None:
+            if routed:
+                stuck.append(ground[i].contact)
+                continue
+            best = e.copy()             # its own straight pillar, as planned
+        cxy.append(best[:2].copy())
+        ctop.append(float(best[2]))
+        members.append([int(i)])
+
+    out, columns = [], []
+    for c, ms in enumerate(members):
+        top = np.r_[cxy[c], ctop[c]]
+        foot = np.r_[cxy[c], base]
+        columns.append(Pillar(Contact(top, np.array([0.0, 0.0, -1.0])), top, foot, False))
+        for j in ms:
+            pl = ground[j]
+            path = [pl.tip_end, top, foot] if np.linalg.norm(pl.tip_end - top) > 1e-6 else None
+            out.append(Pillar(pl.contact, pl.tip_end, foot, False, path))
+    return out, columns, stuck
 
 
 def _tip_solids(pl: Pillar, p: SupportParams, n: int) -> list[m3.Manifold]:
@@ -632,6 +791,7 @@ def _samples(A: np.ndarray, B: np.ndarray, t0: float, t1: float, counts: np.ndar
     seg = np.repeat(np.arange(len(A)), counts)
     first = np.cumsum(counts) - counts
     k = np.arange(int(counts.sum())) - first[seg]
+    t0 = np.broadcast_to(np.asarray(t0, np.float64), (len(A),))[seg]
     t = t0 + (t1 - t0) * k / np.maximum(counts[seg] - 1, 1)
     return seg, A[seg] + t[:, None] * (B[seg] - A[seg])
 
@@ -664,9 +824,10 @@ def _crosses_many(rc, A: np.ndarray, B: np.ndarray) -> np.ndarray:
     return _any_per(seg, fwd, n) & _any_per(seg, back, n)
 
 
-def _segments_clear(model, A, B, clearance) -> np.ndarray:
+def _segments_clear(model, A, B, clearance, free: float | None = None) -> np.ndarray:
     """Per segment A[i]→B[i]: it does not pass through the model and keeps clearance[i] from
-    its surface except right at A[i] (a tip end may sit close to the surface).
+    its surface except right at A[i] (a tip end may sit close to the surface): the first
+    quarter, or with `free` only the first `free` mm (at most the quarter).
 
     The exact test: no crossing (`_crosses_many`), and points every 0.5 mm of the far three
     quarters clear of the surface, the end not inside. Two shortcuts with the same answers:
@@ -689,11 +850,22 @@ def _segments_clear(model, A, B, clearance) -> np.ndarray:
     h = rc.voxel
     idx = np.flatnonzero(todo)
     a, b, cc, LL = A[idx], B[idx], c[idx], L[idx]
-    seg, far = _samples(a, b, 0.25, 1.0, np.maximum(2, np.ceil(0.75 * LL / h).astype(np.int64) + 1))
+    f0 = np.full(len(idx), 0.25) if free is None else np.minimum(0.25, free / LL)
+    # certainly too close: one of the exact test's points (below) is, by the grid's upper bound
+    cnt = np.maximum(2, (LL / 0.5).astype(np.int64))
+    pseg, pts = _samples(a, b, f0, 1.0, cnt)
+    close = _any_per(pseg, rc.surely_near(pts, cc[pseg]), len(idx))
+    if close.any():
+        ok[idx[close]] = False
+        keep = ~close
+        if not keep.any():
+            return ok
+        idx, a, b, cc, LL, f0 = idx[keep], a[keep], b[keep], cc[keep], LL[keep], f0[keep]
+    seg, far = _samples(a, b, f0, 1.0, np.maximum(2, np.ceil((1 - f0) * LL / h).astype(np.int64) + 1))
     sure = ~_any_per(seg, ~rc.far_outside(far, np.maximum(cc[seg] + h / 2, h)), len(idx))
     # certainly clear: only the quarter at a for crossings
     q = np.flatnonzero(sure)
-    ok[idx[q]] = ~_crosses_many(rc, a[q], a[q] + 0.25 * (b[q] - a[q]))
+    ok[idx[q]] = ~_crosses_many(rc, a[q], a[q] + f0[q, None] * (b[q] - a[q]))
     rest = np.flatnonzero(~sure)
     if not len(rest):
         return ok
@@ -718,7 +890,7 @@ def _segments_clear(model, A, B, clearance) -> np.ndarray:
     rest = rest[~cross]
     if not len(rest):
         return ok
-    pseg, pts = _samples(a[rest], b[rest], 0.25, 1.0, np.maximum(2, (LL[rest] / 0.5).astype(np.int64)))
+    pseg, pts = _samples(a[rest], b[rest], f0[rest], 1.0, np.maximum(2, (LL[rest] / 0.5).astype(np.int64)))
     near = np.zeros(len(pts), bool)
     pc = cc[rest][pseg]
     check = ~rc.far_outside(pts, pc)              # the others are certainly clear
@@ -753,6 +925,8 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
     Returns (pillars, rejected, nodes, roots)."""
     import heapq
     pillars, rejected = plan_pillars(model, contacts, p)
+    rejected = rejected + [pl.contact for pl in pillars if pl.route]   # trees don't route yet
+    pillars = [pl for pl in pillars if not pl.route]
     ground = [i for i, pl in enumerate(pillars) if not pl.on_model]
     nodes = [_Node(pillars[i].tip_end.copy()) for i in ground]
     slope = {1: 30.0, 2: p.max_branch_angle}.get(int(p.tree_height_type), 45.0)   # ° from horizontal
@@ -760,7 +934,8 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
     base = p.base_z
     zmin_join = base + 1.0
     cap = base + p.max_branch_height if int(p.tree_height_type) == 1 else math.inf
-    clearance = p.branch_width / 2 + 0.1
+    strict = not p.inner_support            # raft only: nothing but the tips near the model
+    clearance = p.branch_width / 2 + (BED_GAP if strict else 0.1)
     top = max((nd.pos[2] for nd in nodes), default=base)
     reach = 2 * (min(top, cap) - zmin_join) * tan_a + 1e-6
     active = set(range(len(nodes)))
@@ -778,7 +953,7 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
         xy = np.array([nd.pos[:2] for nd in nodes])
         for i, j in cKDTree(xy).query_pairs(reach):
             push(i, j)
-    trunk_clear = p.pillar_bottom_width / 2 + 0.1
+    trunk_clear = bed_clearance(p) if strict else p.pillar_bottom_width / 2 + 0.1
     good: dict = {}                     # (i, j) → the merge is allowed (depends only on i, j)
 
     def judge(batch):
@@ -793,7 +968,7 @@ def plan_tree(model: trimesh.Trimesh, contacts: list[Contact], p: SupportParams)
                 if np.linalg.norm(q - m) > 1e-6:
                     A.append(q), B.append(m), C.append(clearance), owner.append(k)
             A.append(m), B.append(np.array([m[0], m[1], base])), C.append(trunk_clear), owner.append(k)
-        clear = _segments_clear(model, np.array(A), np.array(B), np.array(C))
+        clear = _segments_clear(model, np.array(A), np.array(B), np.array(C), TIP_FREE if strict else None)
         bad = np.zeros(len(batch), bool)
         bad[np.array(owner)[~clear]] = True
         for k, e in enumerate(batch):
@@ -871,9 +1046,10 @@ def build_tree_supports(model: trimesh.Trimesh, contacts: list[Contact], p: Supp
     return SupportResult(join_solids(solids), pillars, rejected, len(braces), holes, trunks=len(roots))
 
 
-def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float) -> list[tuple[int, int]]:
-    """Minimum spanning tree over Delaunay neighbours no further apart than max_dist."""
-    from scipy.sparse import coo_matrix
+def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float, max_group: int = 0) -> list[tuple[int, int]]:
+    """Shortest Delaunay neighbours no further apart than max_dist, joined Kruskal-style into
+    groups of at most max_group pillars (0: no limit, one minimum spanning tree). Small groups
+    keep the supports in pieces that snap off one at a time instead of one fused cage."""
     if len(feet) < 2:
         return []
     xy = np.array([pl.foot[:2] for pl in feet])
@@ -891,10 +1067,23 @@ def _brace_pairs(feet: list[Pillar], max_dist: float, min_dist: float) -> list[t
     w = np.linalg.norm(xy[e[:, 0]] - xy[e[:, 1]], axis=1)
     ok = (w <= max_dist) & (w > min_dist)
     e, w = e[ok], w[ok]
-    if len(e) == 0:
-        return []
-    mst = minimum_spanning_tree(coo_matrix((w, (e[:, 0], e[:, 1])), shape=(len(feet), len(feet)))).tocoo()
-    return list(zip(mst.row.tolist(), mst.col.tolist()))
+    parent = list(range(len(feet)))
+    size = [1] * len(feet)
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    out = []
+    for k in np.argsort(w, kind="stable"):
+        a, b = int(e[k, 0]), int(e[k, 1])
+        ra, rb = find(a), find(b)
+        if ra == rb or (max_group > 0 and size[ra] + size[rb] > max_group):
+            continue
+        parent[rb] = ra
+        size[ra] += size[rb]
+        out.append((a, b))
+    return out
 
 
 def _cross_braces(feet: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
@@ -902,9 +1091,9 @@ def _cross_braces(feet: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
     first at startHeight above the raft, then every crossInterval [names OBSERVED; layout
     GOOSLICER]."""
     rods = []
-    r = p.cross_width / 2
+    r = min(p.cross_width, p.brace_ratio * p.pillar_bottom_width) / 2
     tan = math.tan(math.radians(p.cross_angle))
-    for a, b in _brace_pairs(feet, p.cross_max_dist, p.pillar_bottom_width):
+    for a, b in _brace_pairs(feet, p.cross_max_dist, p.pillar_bottom_width, p.brace_group):
         A, B = feet[a], feet[b]
         d = float(np.linalg.norm(A.foot[:2] - B.foot[:2]))
         rise = d * tan
@@ -924,10 +1113,10 @@ def _bracing(ground: list[Pillar], p: SupportParams) -> list[m3.Manifold]:
     xy = np.array([pl.foot[:2] for pl in ground]) if ground else np.zeros((0, 2))
     top = np.array([pl.tip_end[2] for pl in ground])
     rods = []
-    r = p.edge_width / 2
+    r = min(p.edge_width, p.brace_ratio * p.pillar_bottom_width) / 2
     tan = math.tan(math.radians(p.diamond_angle))
     z0 = p.base_z + 0.5
-    for a, b in _brace_pairs(ground, p.diamond_width, p.edge_width):
+    for a, b in _brace_pairs(ground, p.diamond_width, p.edge_width, p.brace_group):
         d = float(np.linalg.norm(xy[a] - xy[b]))
         rise = d * tan
         zmax = min(top[a], top[b]) - 0.3
@@ -950,6 +1139,45 @@ def raft_outline(ground: list[Pillar], p: SupportParams):
     return MultiPoint(pts).convex_hull.buffer(grow, quad_segs=8)
 
 
+def foot_radius(p: SupportParams) -> float:
+    return p.plat_connect_radius if p.plat_connect else p.pillar_bottom_width / 2
+
+
+def hole_layout(p: SupportParams) -> tuple[float, float] | None:
+    """(pitch, radius) of the raft's hole grid, or None without holes. The grid is laid out
+    first, the same everywhere and anchored to the plate, and the pillars stand between the
+    holes [GOOSLICER]. A hole shrinks below holeRadius when a pillar foot would not otherwise
+    fit at the middle of three holes (pitch / √3 from each)."""
+    if not (p.raft and p.raft_holes and p.hole_radius > 0 and p.hole_interval > 0):
+        return None
+    a = p.hole_interval
+    r = min(p.hole_radius, a / math.sqrt(3) - foot_radius(p) - 0.1)
+    return (a, r) if r >= 0.4 else None
+
+
+def hole_centres(lo, hi, a: float) -> np.ndarray:
+    """Hex grid of hole centres at pitch a covering the box lo..hi (x, y), anchored at the
+    plate origin so it does not move with the pillars."""
+    dx = a * math.sqrt(3) / 2
+    i = np.arange(math.floor(lo[0] / dx) - 1, math.ceil(hi[0] / dx) + 2)
+    j = np.arange(math.floor(lo[1] / a) - 1, math.ceil(hi[1] / a) + 2)
+    I, J = np.meshgrid(i, j, indexing="ij")
+    return np.column_stack([(I * dx).ravel(), (J * a + np.where(I % 2, a / 2, 0)).ravel()])
+
+
+def pillar_spots(lo, hi, p: SupportParams) -> np.ndarray | None:
+    """Where a pillar may stand on a raft with holes: the middle of each three neighbouring
+    holes (hex grid: pitch / √3 apart). None when there are no holes."""
+    lay = hole_layout(p)
+    if lay is None:
+        return None
+    a, _ = lay
+    c = hole_centres(lo, hi, a)
+    t = c[Delaunay(c).simplices]
+    edge = np.linalg.norm(t - np.roll(t, 1, axis=1), axis=2)
+    return t[np.all(np.abs(edge - a) < 1e-6, axis=1)].mean(axis=1)    # equilateral cells only
+
+
 def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
     top = raft_outline(ground, p)
     inset = p.raft_height / max(math.tan(math.radians(p.raft_slot_angle)), 1e-3)
@@ -959,29 +1187,20 @@ def _raft(ground: list[Pillar], p: SupportParams) -> tuple[m3.Manifold, int]:
     pts = [(x, y, 0.0) for x, y in bot.exterior.coords] + [(x, y, p.raft_height) for x, y in top.exterior.coords]
     raft = m3.Manifold.hull_points(pts)
     holes = 0
-    if p.raft_holes and p.hole_radius > 0 and p.hole_interval > 0:
-        a = p.hole_interval
+    lay = hole_layout(p)
+    if lay is not None:
+        a, r = lay
         minx, miny, maxx, maxy = top.bounds
-        dx = a * math.sqrt(3) / 2
-        cs = []
-        for i in range(int((maxx - minx) / dx) + 2):
-            x = minx + i * dx
-            for j in range(int((maxy - miny) / a) + 2):
-                cs.append((x, miny + j * a + (a / 2 if i % 2 else 0)))
-        cs = np.array(cs)
+        cs = hole_centres((minx, miny), (maxx, maxy), a)
         from shapely import contains_xy
-        inner = bot.buffer(-(p.hole_radius + 0.5))
+        inner = bot.buffer(-(r + 0.3))
         cs = cs[contains_xy(inner, cs[:, 0], cs[:, 1])] if not inner.is_empty else cs[:0]
+        # a pillar that could not stand between holes keeps raft under it: that hole is left out
         feet = np.array([pl.foot[:2] for pl in ground])
-        # pillar feet stay on raft material: in arc.goo no pillar overlaps a hole by more than
-        # 4% of its section [SAMPLE]
-        clear = p.hole_radius + p.pillar_bottom_width / 2 - 0.05
-        if p.plat_connect:
-            clear = p.hole_radius + p.plat_connect_radius - 0.05
         if len(cs):
             d, _ = cKDTree(feet).query(cs)
-            cs = cs[d >= clear]
-        cyl = [m3.Manifold.cylinder(p.raft_height + 0.2, p.hole_radius, p.hole_radius, p.hole_edges)
+            cs = cs[d >= r + foot_radius(p) - 0.05]
+        cyl = [m3.Manifold.cylinder(p.raft_height + 0.2, r, r, p.hole_edges)
                .translate([float(x), float(y), -0.1]) for x, y in cs]
         if cyl:
             raft = raft - m3.Manifold.batch_boolean(cyl, m3.OpType.Add)
